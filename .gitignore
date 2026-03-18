@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.env
+
+# Data & models 
+ml/data/raw/
+ml/data/processed/
+*.pt
+*.pth
+*.ckpt
+
+# Audio
+*.wav
+*.mp3
+
+# Node
+node_modules/
+frontend/dist/
+frontend/build/
+
+# Misc
+.DS_Store
+*.log
+EOF

@@ -1,0 +1,16 @@
+torch
+torchaudio
+numpy
+librosa
+matplotlib
+phonemizer
+inflect
+tqdm
+PyYAML
+tensorboard
+scikit-learn
+jupyter
+fastapi
+uvicorn
+python-multipart
+pydantic
