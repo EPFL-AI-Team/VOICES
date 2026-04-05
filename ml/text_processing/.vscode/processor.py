@@ -35,19 +35,37 @@ class TextProcessor:
             a variable-length sequence of token IDs corresponding to a single 
             segment. Returns an empty list if the input is invalid.
         """
-        if not raw_text or not raw_text.strip():
-                return []
+
+        if not isinstance(raw_text, str):
+            raise TypeError(f"TextProcessor expects a string, received {type(raw_text)}")
         
-        normalized = self.normalizer.clean(raw_text)
+
+        if not raw_text or not raw_text.strip():
+            return []
+        
+        try:
+            normalized = self.normalizer.normalize(raw_text)
+        except Exception as e:
+            raise RuntimeError("Normalization failed during text processing.") from e
+        
         if not normalized:
              return []
 
-        segmented_strings = self.segmenter.segment(normalized, max_length)
+        try:
+            segmented_strings = self.segmenter.segment(normalized, max_length)
+        except Exception as e:
+             raise RuntimeError("Segmentation failed during text processing.") from e
+        
+        if not segmented_strings:
+            return []
 
-        tokenized_batches = [
-            self.tokenizer.encode(segment) 
-            for segment in segmented_strings
-        ]
+        tokenized_batches = []
+        for segment in segmented_strings:
+            try:
+                token_ids = self.tokenizer.encode(segment)
+                tokenized_batches.append(token_ids)
+            except Exception as e:
+                raise RuntimeError(f"Tokenization failed on segment: '{segment}'.") from e
         
         return tokenized_batches
 
