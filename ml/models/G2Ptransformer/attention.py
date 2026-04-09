@@ -70,6 +70,9 @@ class MultiHeadAttention(nn.Module):
 
         if is_causal and attn_mask is not None:
             raise ValueError("Cannot apply both an attn_mask and is_causal=True. Choose one.")
+        
+        if attn_mask is not None and attn_mask.dtype != torch.bool:
+            attn_mask = attn_mask.bool()
       
         # Query, Key and Value transformations
         q = self.W_q(query).view(B, T_q, self.num_heads, self.d_k).transpose(1, 2)
