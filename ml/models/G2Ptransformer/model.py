@@ -28,11 +28,11 @@ class Transformer(nn.Module):
         self, 
         src_vocab_size: int, 
         tgt_vocab_size: int, 
-        d_model: int = 512, 
-        num_heads: int = 8, 
-        num_layers: int = 6, 
-        d_ff: int = 2048, 
-        max_seq_length: int = 5000, 
+        d_model: int = 128, 
+        num_heads: int = 4, 
+        num_layers: int = 3, 
+        d_ff: int = 512, 
+        max_seq_length: int = 100, 
         dropout: float = 0.1
     ):
         super().__init__()
@@ -85,9 +85,77 @@ class Transformer(nn.Module):
         # Repeatedly pass the target into the decoder
         dec_out = tgt_embedded
         for layer in self.decoder_layers:
-            dec_out = layer(dec_out, enc_out, src_mask, tgt_mask, is_causal = True)
+            dec_out = layer(dec_out, enc_out, src_mask, tgt_mask)
             
         # Final output. Finally !
         logits = self.generator(dec_out)
         
         return logits
+    
+
+
+    @torch.no_grad()
+    def generate(
+        self, 
+        src: torch.Tensor, 
+        src_mask: torch.Tensor, 
+        max_length: int, 
+        sos_index: int, 
+        eos_index: int
+    ) -> torch.Tensor:
+        """
+        Does autoregressive decoding to infer the target sequence token by token.
+        
+        Args:
+            src (torch.Tensor): The source sequence token IDs. Shape: (batch_size, src_len)
+            src_mask (torch.Tensor): The source padding mask.
+            max_length (int): The cutoff length for generation.
+            sos_idx (int): The integer ID representing the <bos> / <sos> token.
+            eos_idx (int): The integer ID representing the <eos> token.
+            
+        Returns:
+            torch.Tensor: The generated target sequence. Shape: (batch_size, generated_len)
+        """
+        # Ensure dropout layers are bypassed during inference
+        self.eval() 
+        
+        # Get the Batch size
+        B = src.size(0)
+        device = src.device
+        
+        # Encoder forward pass
+    
+        src_embedded = self.pe(self.src_embed(src) * math.sqrt(self.d_model))
+        enc_out = src_embedded
+        for layer in self.encoder_layers:
+            enc_out = layer(enc_out, src_mask)
+            
+            
+        # Target sequence initialization (we start with the simple sos token)
+        tgt = torch.full((B, 1), sos_index, dtype=torch.long, device=device)
+        
+        # Autoregressive loop. This loop will gradually (token by token), generate the target sequence.
+        for _ in range(max_length):
+
+            # Decoder forward pass
+            tgt_embedded = self.pe(self.tgt_embed(tgt) * math.sqrt(self.d_model))
+            dec_out = tgt_embedded
+            for layer in self.decoder_layers:
+                dec_out = layer(dec_out, enc_out, src_mask = src_mask, tgt_mask = None, is_causal = True)
+                
+            # The last vector of the output represents "information about what the model thinks the next token is".
+            last_token_repr = dec_out[:, -1, :]
+
+            # This "information" is converted into logits, which reprsent the "similarity scores" between the "information" and each token.
+            logits = self.generator(last_token_repr)
+            
+            # Note that we don't have to apply the softmax here, as the softmax conserves the relative ordering of the elements. It would be redundant.
+            next_token = torch.argmax(logits, dim = -1, keepdim=True)          
+            tgt = torch.cat([tgt, next_token], dim = 1)
+            
+            # Early stopping.
+            # This is an optimization. If all sequences in the batch have emitted the EOS token, we can break.
+            if (tgt == eos_index).any(dim=1).all():
+                break
+            
+        return tgt
