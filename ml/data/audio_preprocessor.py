@@ -54,11 +54,11 @@ class AudioPreprocessor:
         return mel_spec
 
     # Plotting functions (readapted from https://docs.pytorch.org/audio/stable/tutorials/audio_feature_extractions_tutorial.html)
-    def plot_waveform(self, waveform, sample_rate, title=None, ax=None):
+    def plot_waveform(self, waveform, title=None, ax=None):
         waveform = waveform.numpy()
 
         num_channels, num_frames = waveform.shape
-        time_axis = torch.arange(0, num_frames) / sample_rate
+        time_axis = torch.arange(0, num_frames) / self.sample_rate
 
         if ax is None:
             _, axes = plt.subplots(num_channels, 1)
