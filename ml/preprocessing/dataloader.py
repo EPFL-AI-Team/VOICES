@@ -97,7 +97,7 @@ class BaseTTSDataLoader(Dataset, ABC):
         return result
 
 
-#The first model to be loaded, LJSpeechDataset
+# The first model to be loaded, LJSpeechDataset
 class LJSpeechDataLoader(BaseTTSDataLoader):
 
     @property
@@ -128,10 +128,12 @@ class LJSpeechDataLoader(BaseTTSDataLoader):
                 if not os.path.isfile(audio_path):
                     continue
 
-                self.entries.append({
-                    "audio_path": audio_path,
-                    "transcript": clean_text,
-                })
+                self.entries.append(
+                    {
+                        "audio_path": audio_path,
+                        "transcript": clean_text,
+                    }
+                )
 
 
 class LibriTTSRDataLoader(BaseTTSDataLoader):
@@ -144,14 +146,18 @@ class LibriTTSRDataLoader(BaseTTSDataLoader):
         for txt_file in sorted(self.data_folder.rglob("*.normalized.txt")):
             transcript = txt_file.read_text(encoding="utf-8").strip()
 
-            wav_file = txt_file.with_suffix("").with_suffix(".wav")
+            wav_file = txt_file.with_name(
+                txt_file.name.replace(".normalized.txt", ".wav")
+            )
             if not wav_file.is_file():
                 continue
 
-            self.entries.append({
-                "audio_path": str(wav_file),
-                "transcript": transcript,
-            })
+            self.entries.append(
+                {
+                    "audio_path": str(wav_file),
+                    "transcript": transcript,
+                }
+            )
 
 
 class VCTKDataLoader(BaseTTSDataLoader):
@@ -177,14 +183,18 @@ class VCTKDataLoader(BaseTTSDataLoader):
                 transcript = txt_file.read_text(encoding="utf-8").strip()
                 utterance_id = txt_file.stem
 
-                audio_path = audio_dir / speaker_id / f"{utterance_id}_mic1.flac" # can change to mic 2, talk with them TODO
+                audio_path = (
+                    audio_dir / speaker_id / f"{utterance_id}_mic1.flac"
+                )  # can change to mic 2, talk with them TODO
                 if not audio_path.is_file():
                     continue
 
-                self.entries.append({
-                    "audio_path": str(audio_path),
-                    "transcript": transcript,
-                })
+                self.entries.append(
+                    {
+                        "audio_path": str(audio_path),
+                        "transcript": transcript,
+                    }
+                )
 
 
 class HiFiTTSDataLoader(BaseTTSDataLoader):
@@ -210,10 +220,12 @@ class HiFiTTSDataLoader(BaseTTSDataLoader):
                     if not audio_path.is_file():
                         continue
 
-                    self.entries.append({
-                        "audio_path": str(audio_path),
-                        "transcript": entry["text"],
-                    })
+                    self.entries.append(
+                        {
+                            "audio_path": str(audio_path),
+                            "transcript": entry["text"],
+                        }
+                    )
 
 
 #
@@ -233,7 +245,7 @@ def build_dataset(
     name: str, data_folder: str | Path, target_sample_rate: int = 22_050
 ) -> BaseTTSDataLoader:
     """Build a dataset by name.
-    
+
     Usage:
         dataset = build_dataset("ljspeech", "/path/to/LJSpeech-1.1")
     """
@@ -244,28 +256,28 @@ def build_dataset(
     return REGISTRY[name](data_folder, target_sample_rate=target_sample_rate)
 
 
-#- TESTER - 
+# - TESTER -
 if __name__ == "__main__":
     data_root = Path(__file__).parent.parent / "data"
- 
+
     DATASET_FOLDERS = {
         "ljspeech": data_root / "LJSpeech-1.1",
         "libritts_r": data_root / "LibriTTS_R",
         "vctk": data_root / "VCTK-Corpus-0.92",
         "hifi_tts": data_root / "hi_fi_tts",
     }
- 
+
     for name, folder in DATASET_FOLDERS.items():
         if not folder.exists():
             print(f"[{name}] | Skipping, folder not found: {folder}")
             continue
- 
+
         dataset = build_dataset(name, folder)
- 
+
         if len(dataset) == 0:
             print(f"[{name}] | No entries loaded, skipping sample")
             continue
- 
+
         sample = dataset[0]
         print(f"[{name}] | Sample 0:")
         for key in STANDARD_KEYS:
@@ -275,4 +287,3 @@ if __name__ == "__main__":
             else:
                 print(f"  {key}: {value}")
         print()
- 
