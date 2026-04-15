@@ -1,6 +1,6 @@
 import json
 
-class TTSTokenizer:
+class PhonemeTokenizer:
     """
     Maps phonetic symbols (ARPAbet) to integer IDs (tokens).
     """
