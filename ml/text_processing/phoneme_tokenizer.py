@@ -52,8 +52,10 @@ class PhonemeTokenizer:
         """
         tokens = [self.bos_id]
         for p in phonemes:
-            # Strip any stress digits defensively, in case the caller passes them
-            p_clean = p.rstrip("012").upper()
+            # Strip a single trailing stress digit if present (ARPAbet stress
+            # is always one char: 0/1/2).
+            p_up = p.upper()
+            p_clean = p_up[:-1] if p_up and p_up[-1] in "012" else p_up
             tokens.append(self.phoneme_to_token.get(p_clean, self.unk_id))
         tokens.append(self.eos_id)
 

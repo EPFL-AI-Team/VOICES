@@ -52,13 +52,21 @@ class LibriG2PDataset(Dataset):
             ds = load_dataset(
                 "parquet",
                 data_files=data_files,
-                split="train",  # this is the split of the *loaded* files, not the HF split
+                split="train",
                 cache_dir=str(cache_dir) if cache_dir else None,
             )
             loaded.append(ds)
             print(f"[LibriG2P] Loaded '{split_name}': {len(ds)} rows")
 
         self.data = concatenate_datasets(loaded) if len(loaded) > 1 else loaded[0]
+
+        expected_cols = {"char", "phn"}
+        missing = expected_cols - set(self.data.column_names)
+        if missing:
+            raise KeyError(
+                f"LibriG2P rows are missing expected columns {missing}. "
+                f"Got columns: {self.data.column_names}. "
+            )
         print(f"[LibriG2P] Total: {len(self.data)} rows across {self.sources}")
 
     def __len__(self) -> int:
@@ -81,10 +89,6 @@ class LibriG2PDataset(Dataset):
 def make_g2p_collate_fn(pad_id: int = 0):
     """
     Returns a collate_fn that pads each batch to its own max length.
-
-    Much more efficient than padding every sample to a global max: lexicon
-    entries are ~7 chars while sentences can be 100+ chars, so a global cap
-    would waste >90% of compute on padding for the lexicon samples.
 
     Assumes both tokenizers use pad_id = 0 (they do — <pad> is the first
     special token in both vocabs).
