@@ -1,3 +1,6 @@
+import json
+
+
 class PhonemeTokenizer:
     """
     A phoneme-level tokenizer for ARPAbet without stress markers.
@@ -12,17 +15,54 @@ class PhonemeTokenizer:
     # ARPAbet without stress digits (0, 1, 2 dropped)
     ARPABET = [
         # Vowels and diphthongs
-        "AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY",
-        "IH", "IY", "OW", "OY", "UH", "UW",
+        "AA",
+        "AE",
+        "AH",
+        "AO",
+        "AW",
+        "AY",
+        "EH",
+        "ER",
+        "EY",
+        "IH",
+        "IY",
+        "OW",
+        "OY",
+        "UH",
+        "UW",
         # Consonants
-        "B", "CH", "D", "DH", "F", "G", "HH", "JH", "K", "L",
-        "M", "N", "NG", "P", "R", "S", "SH", "T", "TH", "V",
-        "W", "Y", "Z", "ZH",
+        "B",
+        "CH",
+        "D",
+        "DH",
+        "F",
+        "G",
+        "HH",
+        "JH",
+        "K",
+        "L",
+        "M",
+        "N",
+        "NG",
+        "P",
+        "R",
+        "S",
+        "SH",
+        "T",
+        "TH",
+        "V",
+        "W",
+        "Y",
+        "Z",
+        "ZH",
     ]
 
-    def __init__(self):
-        self.special = ["<pad>", "<unk>", "<bos>", "<eos>"]
-        self.vocab = self.special + self.ARPABET
+    def __init__(self, vocab: list[str] | None = None):
+        if vocab is not None:
+            self.vocab = vocab
+        else:
+            self.special = ["<pad>", "<unk>", "<bos>", "<eos>"]
+            self.vocab = self.special + self.ARPABET
 
         self.phoneme_to_token = {p: i for i, p in enumerate(self.vocab)}
         self.token_to_phoneme = {i: p for i, p in enumerate(self.vocab)}
@@ -82,3 +122,19 @@ class PhonemeTokenizer:
                 continue
             decoded.append(self.token_to_phoneme.get(tid, "<unk>"))
         return decoded
+
+    def save(self, path: str) -> None:
+        """
+        Save vocab to JSON. Pair this file with every checkpoint so the model
+        can be reloaded with the exact tokenizer it was trained with, even if
+        the hardcoded ARPABET list is changed in the future.
+        """
+        with open(path, "w") as f:
+            json.dump({"vocab": self.vocab}, f)
+
+    @classmethod
+    def from_file(cls, path: str) -> "PhonemeTokenizer":
+        """Load tokenizer from a saved vocab JSON. Use at inference time."""
+        with open(path) as f:
+            data = json.load(f)
+        return cls(vocab=data["vocab"])
