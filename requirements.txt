@@ -16,3 +16,4 @@ python-multipart
 pydantic
 wetext
 torchcodec
+datasets
