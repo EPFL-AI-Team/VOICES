@@ -3,9 +3,8 @@ import torch.nn as nn
 import math
 from typing import Optional
 
-# Import the blocks and sublayers you have built
 from blocks import EncoderLayer, DecoderLayer
-from sublayers import PositionalEncoding
+from embeddings import PositionalEncoding
 
 
 class Transformer(nn.Module):
