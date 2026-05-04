@@ -7,8 +7,8 @@ from torch.utils.data import Dataset
 
 from datasets import load_dataset, concatenate_datasets
 
-from text_processing.text_tokenizer import TextTokenizer
-from text_processing.phoneme_tokenizer import PhonemeTokenizer
+from ml.text_processing.text_tokenizer import TextTokenizer
+from ml.text_processing.phoneme_tokenizer import PhonemeTokenizer
 
 
 class LibriG2PDataset(Dataset):
