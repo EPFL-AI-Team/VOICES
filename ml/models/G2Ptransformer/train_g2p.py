@@ -21,13 +21,13 @@ project_root = Path(__file__).resolve().parent.parent.parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-from model import Transformer
-from trainer import G2PTrainer
+from .model import Transformer
+from .trainer import G2PTrainer
 from torch.utils.data import DataLoader
 
-from ml.preprocessing.g2p_data import LibriG2PDataset, make_g2p_collate_fn
-from ml.text_processing.text_tokenizer import TextTokenizer
-from ml.text_processing.phoneme_tokenizer import PhonemeTokenizer
+from preprocessing.g2p_data import LibriG2PDataset, make_g2p_collate_fn
+from text_processing.text_tokenizer import TextTokenizer
+from text_processing.phoneme_tokenizer import PhonemeTokenizer
 
 def main():
 
