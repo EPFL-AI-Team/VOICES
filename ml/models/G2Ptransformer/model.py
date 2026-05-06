@@ -3,8 +3,8 @@ import torch.nn as nn
 import math
 from typing import Optional
 
-from blocks import EncoderLayer, DecoderLayer
-from embeddings import PositionalEncoding
+from .blocks import EncoderLayer, DecoderLayer
+from .embeddings import PositionalEncoding
 
 
 class Transformer(nn.Module):
