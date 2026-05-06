@@ -2,8 +2,8 @@ import torch
 import torch.nn as nn
 from typing import Optional
 
-from attention import MultiHeadAttention
-from sublayers import PositionalFeedForward
+from .attention import MultiHeadAttention
+from .sublayers import PositionalFeedForward
 
 class EncoderLayer(nn.Module):
 
