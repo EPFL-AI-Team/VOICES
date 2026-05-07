@@ -26,7 +26,8 @@ from .trainer import G2PTrainer
 from torch.utils.data import DataLoader
 
 from preprocessing.g2p_data import LibriG2PDataset, make_g2p_collate_fn
-from text_processing.text_tokenizer import TextTokenizer
+# from text_processing.text_tokenizer import TextTokenizer
+from text_processing.spm_tokenizer import SpmTokenizer
 from text_processing.phoneme_tokenizer import PhonemeTokenizer
 
 def main():
@@ -50,7 +51,7 @@ def main():
     # Basic config
 
     batch_size = 128
-    epochs = 50
+    epochs = 2
     learning_rate = 3e-4
 
     # Hyperparameters
@@ -69,7 +70,9 @@ def main():
 
     # Tokenizer and Dataset Initialization
     
-    grapheme_tokenizer = TextTokenizer()
+    # grapheme_tokenizer = TextTokenizer()
+    model_path = str(project_root / "assets" / "libri_g2p_4k.model")
+    grapheme_tokenizer = SpmTokenizer(model_path=model_path)
     phoneme_tokenizer = PhonemeTokenizer()
     
     train_dataset = LibriG2PDataset(grapheme_tokenizer, phoneme_tokenizer, "train") 
@@ -103,7 +106,10 @@ def main():
 
     # Model and optimizer initialization
     
-    src_vocab_size = len(grapheme_tokenizer.vocab)
+    #src_vocab_size = len(grapheme_tokenizer.vocab)
+    #tgt_vocab_size = phoneme_tokenizer.vocab_size
+
+    src_vocab_size = grapheme_tokenizer.vocab_size 
     tgt_vocab_size = phoneme_tokenizer.vocab_size
 
     model = Transformer(

@@ -7,7 +7,8 @@ from torch.utils.data import Dataset
 
 from datasets import load_dataset, concatenate_datasets
 
-from ml.text_processing.text_tokenizer import TextTokenizer
+# from ml.text_processing.text_tokenizer import TextTokenizer
+from ml.text_processing.spm_tokenizer import SpmTokenizer
 from ml.text_processing.phoneme_tokenizer import PhonemeTokenizer
 
 
@@ -22,7 +23,7 @@ class LibriG2PDataset(Dataset):
 
     def __init__(
         self,
-        grapheme_tokenizer: TextTokenizer,
+        grapheme_tokenizer: SpmTokenizer,
         phoneme_tokenizer: PhonemeTokenizer,
         split: str = "train",
         sources: Sequence[str] = ("sentence", "lexicon"),

@@ -17,3 +17,4 @@ pydantic
 wetext
 torchcodec
 datasets
+sentencepiece
