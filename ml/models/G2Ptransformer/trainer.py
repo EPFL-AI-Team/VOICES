@@ -13,6 +13,7 @@ class G2PTrainer:
         self,
         model: nn.Module,
         optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler,
         pad_idx: int,
         device: str,
         ckpt_dir=None,
@@ -29,11 +30,12 @@ class G2PTrainer:
 
         self.model = model.to(device)
         self.optimizer = optimizer
+        self.scheduler = scheduler
         self.pad_idx = pad_idx
         self.device = device
 
         # We pass 'ignore_index=self.pad_idx' so the model isn't penalized for failing to predict padding.
-        self.criterion = nn.CrossEntropyLoss(ignore_index=self.pad_idx)
+        self.criterion = nn.CrossEntropyLoss(ignore_index=self.pad_idx, label_smoothing= 0.1)
 
         self.ckpt_dir = Path(ckpt_dir) if ckpt_dir else None
         if self.ckpt_dir:
@@ -131,6 +133,7 @@ class G2PTrainer:
 
         # Update the weights
         self.optimizer.step()
+        self.scheduler.step()
 
         return loss.item()
 

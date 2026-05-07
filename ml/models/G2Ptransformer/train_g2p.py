@@ -119,18 +119,28 @@ def main():
     model = model.to(device)
     
     # We will use Adam as the optimizer
-    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
+    # Moreover, a rate scheduler is used to ensure that after the random initialization of the weights, the gradient descent is more stable.
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr = learning_rate, 
+        steps_per_epoch = len(train_loader),
+        epochs = epochs,
+        pct_start = 0.1 
+    )
+    
     ckpt_dir = Path(__file__).parent / "checkpoints"
 
 
     trainer = G2PTrainer(
-        model=model,
-        optimizer=optimizer,
-        pad_idx=pad_idx,
-        device=device,
-        ckpt_dir=ckpt_dir
+        model = model,
+        optimizer = optimizer,
+        scheduler = scheduler,
+        pad_idx = pad_idx,
+        device = device,
+        ckpt_dir = ckpt_dir
     )
 
 
