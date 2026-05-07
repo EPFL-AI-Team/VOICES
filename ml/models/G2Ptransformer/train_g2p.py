@@ -51,7 +51,7 @@ def main():
     # Basic config
 
     batch_size = 128
-    epochs = 2
+    epochs = 50
     learning_rate = 3e-4
 
     # Hyperparameters
@@ -62,7 +62,7 @@ def main():
     d_ff = 512
     dropout = 0.1
     
-    max_seq_length = 512
+    max_seq_length = 1024
 
     device = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")  
     print(f"Executing on device: {device}")
