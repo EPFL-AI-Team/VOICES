@@ -61,7 +61,7 @@ class PhonemeTokenizer:
         if vocab is not None:
             self.vocab = vocab
         else:
-            self.special = ["<pad>", "<unk>", "<bos>", "<eos>"]
+            self.special = ["<pad>", "<unk>", "<bos>", "<eos>", " ", "<dummy1>", "<dummy2>", "<dummy3>", "<dummy4>"]
             self.vocab = self.special + self.ARPABET
 
         self.phoneme_to_token = {p: i for i, p in enumerate(self.vocab)}

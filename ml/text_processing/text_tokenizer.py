@@ -14,7 +14,7 @@ class TextTokenizer:
         """Initializes the vocabulary and mapping dictionaries."""
 
         self.alphabet = list("abcdefghijklmnopqrstuvwxyz' ")
-        self.special = ["<pad>", "<unk>", "<bos>", "<eos>"]
+        self.special = ["<pad>", "<unk>", "<bos>", "<eos>", "<dummy1>", "<dummy2>", "<dummy3>", "<dummy4>"]
 
         self.punctuation = list(".,!?;:()—\"-–")  
 
