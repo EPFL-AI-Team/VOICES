@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 from typing import Tuple
 from pathlib import Path
-
+from tqdm import tqdm
 
 class G2PTrainer:
     """
@@ -15,6 +15,7 @@ class G2PTrainer:
         optimizer: torch.optim.Optimizer,
         pad_idx: int,
         device: str,
+        scheduler=None,
         ckpt_dir=None,
     ):
         """
@@ -29,8 +30,11 @@ class G2PTrainer:
 
         self.model = model.to(device)
         self.optimizer = optimizer
+        self.scheduler = scheduler
         self.pad_idx = pad_idx
         self.device = device
+
+        self.scaler = torch.amp.GradScaler(self.device.type)
 
         # We pass 'ignore_index=self.pad_idx' so the model isn't penalized for failing to predict padding.
         self.criterion = nn.CrossEntropyLoss(ignore_index=self.pad_idx)
@@ -73,7 +77,7 @@ class G2PTrainer:
 
         return src_mask, tgt_mask
 
-    def train_step(self, src: torch.Tensor, tgt: torch.Tensor) -> float:
+    def train_step(self, src: torch.Tensor, tgt: torch.Tensor, accumulation_steps: int) -> float:
         """
         Executes a single training iteration (forward pass, loss calculation, backward pass, and weight update) for one batch.
 
@@ -83,6 +87,7 @@ class G2PTrainer:
         Args:
             src (torch.Tensor): The batched source sequence tensor. Shape: (batch_size, src_seq_len).
             tgt (torch.Tensor): The batched target sequence tensor. Shape: (batch_size, tgt_seq_len).
+            accumulation_steps (int): Number of steps to accumulate gradients over.
 
         Returns:
             float: The scalar loss value for this specific batch.
@@ -112,27 +117,23 @@ class G2PTrainer:
         tgt_expected = tgt[:, 1:]
 
         src_mask, tgt_mask = self.create_masks(src, tgt_input)
-        self.optimizer.zero_grad()
+        
 
-        # Pass the input through the model with the truth value
-        logits = self.model(src, tgt_input, src_mask, tgt_mask)
+        with torch.amp.autocast(self.device.type):
 
-        # Set up tensors and compute loss
-        vocab_size = logits.shape[-1]
-        logits = logits.reshape(-1, vocab_size)
-        tgt_expected = tgt_expected.reshape(-1)
+            # Pass the input through the model
+            logits = self.model(src, tgt_input, src_mask, tgt_mask)
 
-        loss = self.criterion(logits, tgt_expected)
+            vocab_size = logits.shape[-1]
+            logits = logits.reshape(-1, vocab_size)
+            tgt_expected = tgt_expected.reshape(-1)
 
-        # Backpropagation
-        loss.backward()
+            # Compute loss
+            loss = self.criterion(logits, tgt_expected) / accumulation_steps
 
-        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+        self.scaler.scale(loss).backward()
 
-        # Update the weights
-        self.optimizer.step()
-
-        return loss.item()
+        return loss.item() * accumulation_steps
 
     @torch.no_grad()
     def evaluate(self, val_loader) -> float:
@@ -165,14 +166,14 @@ class G2PTrainer:
             tgt_expected = tgt[:, 1:]
 
             src_mask, tgt_mask = self.create_masks(src, tgt_input)
+            with torch.amp.autocast(self.device.type):
+                logits = self.model(src, tgt_input, src_mask, tgt_mask)
 
-            logits = self.model(src, tgt_input, src_mask, tgt_mask)
+                vocab_size = logits.shape[-1]
+                logits = logits.reshape(-1, vocab_size)
+                tgt_expected = tgt_expected.reshape(-1)
 
-            vocab_size = logits.shape[-1]
-            logits = logits.reshape(-1, vocab_size)
-            tgt_expected = tgt_expected.reshape(-1)
-
-            loss = self.criterion(logits, tgt_expected)
+                loss = self.criterion(logits, tgt_expected)
 
             # Notice there is no .backward() and no optimizer.step() here.
 
@@ -181,7 +182,7 @@ class G2PTrainer:
         # Return the average loss across all validation batches
         return total_loss / num_batches
 
-    def train(self, train_loader, val_loader, epochs: int):
+    def train(self, train_loader, val_loader, epochs: int, accumulation_steps: int = 1, start_epoch: int = 0):
         """
         Orchestrates the complete training and validation over multiple epochs.
 
@@ -194,22 +195,43 @@ class G2PTrainer:
             train_loader (torch.utils.data.DataLoader): The DataLoader providing batches of training data.
             val_loader (torch.utils.data.DataLoader): The DataLoader providing batches of validation data.
             epochs (int): The total number of complete passes over the training dataset.
+            accumulation_steps (int): Number of steps to accumulate gradients before updating weights.
+            start_epoch (int): The epoch to resume from (0-indexed). Defaults to 0.
         """
 
-        print(f"Starting training on device: {self.device} for {epochs} epochs...")
+        remaining = epochs - start_epoch
+        print(f"Starting training on device: {self.device} for {remaining} epochs (epoch {start_epoch+1} to {epochs})...")
 
-        for epoch in range(epochs):
+        for epoch in range(start_epoch, epochs):
 
             # Accumulator for the training loss in this epoch
             running_train_loss = 0.0
             num_batches = len(train_loader)
+            
+            self.optimizer.zero_grad()
+
+            progress_bar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}", leave=False)  # epochs is the total target
 
             # Iterate through the training data
-            for src, tgt in train_loader:
+            for i, (src, tgt) in enumerate(progress_bar):
 
-                # Execute a single training step on this batch (forward + backward + optimize)
-                step_loss = self.train_step(src, tgt)
+                # Execute a single training step on this batch (forward + backward)
+                step_loss = self.train_step(src, tgt, accumulation_steps)
                 running_train_loss += step_loss
+                
+                # We update the weights only every "accumulation_steps"
+                if (i + 1) % accumulation_steps == 0 or (i + 1) == num_batches:
+
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                    
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                    if self.scheduler:
+                        self.scheduler.step()
+                    self.optimizer.zero_grad(set_to_none=True)
+                    
+                progress_bar.set_postfix(loss=(running_train_loss / (i + 1)))
 
             # Calculate the average training loss for the entire epoch
             avg_train_loss = running_train_loss / num_batches
@@ -232,11 +254,16 @@ class G2PTrainer:
                     print(f"  -> new best, saved to {self.ckpt_dir}/best.pt")
 
     def _save_checkpoint(self, name: str, epoch: int, val_loss: float):
+
+
+        # Extract the base model if it is wrapped in DataParallel
+        unwrapped_model = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+
         torch.save(
             {
                 "epoch": epoch,
                 "val_loss": val_loss,
-                "model_state": self.model.state_dict(),
+                "model_state": unwrapped_model.state_dict(),
                 "optimizer_state": self.optimizer.state_dict(),
             },
             self.ckpt_dir / name,
