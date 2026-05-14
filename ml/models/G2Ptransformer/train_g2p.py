@@ -1,21 +1,7 @@
-
-"""
-Training script for the G2P model.
-
-This module puts together the entire training pipeline. It initializes the
-text and phoneme tokenizers, loads the LibriG2P dataset, sets up PyTorch DataLoaders,
-and instantiates the Transformer model and optimizer. Finally,
-it triggers the training loop via the G2PTrainer and saves the resulting model weights
-to a local checkpoints directory.
-
-Usage:
-    Execute this script as a module from the root of the project:
-    $ python -m ml.models.G2Ptransformer.train_g2p
-"""
-
 import sys
 from pathlib import Path
 import torch
+import torch.nn as nn
 
 project_root = Path(__file__).resolve().parent.parent.parent.parent
 if str(project_root) not in sys.path:
@@ -26,8 +12,11 @@ from .trainer import G2PTrainer
 from torch.utils.data import DataLoader
 
 from preprocessing.g2p_data import LibriG2PDataset, make_g2p_collate_fn
+from preprocessing.g2p_bucket_batch_sampler import BucketBatchSampler
 from text_processing.text_tokenizer import TextTokenizer
 from text_processing.phoneme_tokenizer import PhonemeTokenizer
+
+
 
 def main():
 
@@ -49,17 +38,22 @@ def main():
 
     # Basic config
 
-    batch_size = 128
-    epochs = 50
-    learning_rate = 3e-4
+    physical_batch_size = 128
+    accumulation_steps = 1
+    
+    # Start with 100, then change learning rate, then do 50 more (150)
+    epochs = 150
+
+    # Start at 3e-4, decrease by factor of 10 after 100 epochs
+    learning_rate = 3e-5
 
     # Hyperparameters
 
-    d_model = 128
+    d_model = 256
     num_heads = 4
-    num_layers = 3
-    d_ff = 512
-    dropout = 0.1
+    num_layers = 4
+    d_ff = 1024
+    dropout = 0.2
     
     max_seq_length = 512
 
@@ -84,21 +78,33 @@ def main():
     pad_idx = grapheme_tokenizer.pad_id
     collate_fn = make_g2p_collate_fn(pad_idx)
 
-    # We set shuffle=True for the train_loader to ensure stochastic gradient descent works.
-    # We set shuffle=False for the val_loader since evaluation should be deterministic.
 
+
+   # We use the bucket sampler to avoid excessive padding
+    train_sampler = BucketBatchSampler(
+        train_dataset, 
+        batch_size=physical_batch_size, 
+    )
+
+    # Add some hardware optimization arguments like num_workers and pin_memory 
     train_loader = DataLoader(
         train_dataset, 
-        batch_size=batch_size, 
-        shuffle=True,          
-        collate_fn=collate_fn
+        batch_sampler=train_sampler, 
+        collate_fn=collate_fn,
+        num_workers=4,               
+        pin_memory=True,
+        persistent_workers=True
     )
     
+    # Same here
     val_loader = DataLoader(
         val_dataset, 
-        batch_size=batch_size, 
+        batch_size=physical_batch_size, 
         shuffle=False,         
-        collate_fn=collate_fn
+        collate_fn=collate_fn,
+        num_workers=4,
+        pin_memory=True,
+        persistent_workers=True
     )
 
     # Model and optimizer initialization
@@ -117,24 +123,42 @@ def main():
         dropout)
     
     model = model.to(device)
+
+    if torch.cuda.device_count() > 1:
+        print(f"Utilizing {torch.cuda.device_count()} GPUs via DataParallel.")
+        model = nn.DataParallel(model)
     
     # We will use Adam as the optimizer
-    optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
 
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
     ckpt_dir = Path(__file__).parent / "checkpoints"
 
 
     trainer = G2PTrainer(
-        model=model,
-        optimizer=optimizer,
-        pad_idx=pad_idx,
-        device=device,
-        ckpt_dir=ckpt_dir
+        model = model,
+        optimizer = optimizer,
+        pad_idx = pad_idx,
+        device = device,
+        ckpt_dir = ckpt_dir
     )
 
 
-    trainer.train(train_loader, val_loader, epochs=epochs)
+    # Resume from checkpoint if one exists
+    start_epoch = 0
+    last_ckpt = ckpt_dir / "best.pt"
+    if last_ckpt.exists():
+        print(f"Resuming from checkpoint: {last_ckpt}")
+        ckpt = torch.load(last_ckpt, map_location=device)
+        # Unwrap DataParallel before loading state dict
+        base_model = model.module if isinstance(model, nn.DataParallel) else model
+        base_model.load_state_dict(ckpt["model_state"])
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+        trainer.best_val_loss = ckpt["val_loss"]
+        start_epoch = ckpt["epoch"] + 1
+        print(f"Resumed from epoch {start_epoch}, best val loss: {trainer.best_val_loss:.4f}")
+
+    trainer.train(train_loader, val_loader, epochs=epochs, accumulation_steps=accumulation_steps, start_epoch=start_epoch)
 
 
 if __name__ == "__main__":
