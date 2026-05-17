@@ -55,12 +55,7 @@ export { phonemize } from "./g2p.backend";
 
 ### Running the backend
 
-Vite proxies `/api/*` to `http://localhost:8000` in dev (see `vite.config.ts`), so make sure the backend is running:
-
-```bash
-# in repo root, in another terminal:
-python -m backend.run
-```
+Vite proxies `/api/*` to `http://localhost:8000` in dev (see `vite.config.ts`)
 
 For production / non-localhost deployments, set `VITE_API_BASE_URL` to the backend's base URL (e.g. `https://voices.example.com`) and rebuild.
 
@@ -89,9 +84,3 @@ frontend/
 │   ├── main.tsx            ← React root
 │   └── types.ts            ← Shared types
 ```
-
-## Notes
-
-- The phoneme card is visual flair while the backend `/api/g2p` doesn't exist yet — `src/lib/g2p.ts` is a tiny dictionary plus a naive letter mapper. The real G2P lives in `ml/models/G2Ptransformer/`; flip `src/api/g2p.ts` once a backend route exists.
-- The waveform under the play button is decorative — random bars, not a real spectrogram.
-- The tweaks panel (gear button bottom-right) persists to `localStorage["voices.tweaks.v4"]`, so accent / dark mode / animation choices survive reloads and Demo ↔ Team nav.
