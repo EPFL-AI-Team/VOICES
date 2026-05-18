@@ -6,7 +6,7 @@ venv/
 .env
 
 # Data & models 
-ml/data
+ml/data/
 *.pt
 *.pth
 *.ckpt
