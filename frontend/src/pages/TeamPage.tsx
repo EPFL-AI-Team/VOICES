@@ -13,7 +13,6 @@ export function TeamPage() {
         <div className="team-hd">
           <h1>
             {TEAM_TITLE}
-            <span className="accent">.</span>
           </h1>
           <div className="meta">
             {TEAM_META.map((line, i) => (
