@@ -11,9 +11,10 @@ tensorboard
 scikit-learn
 jupyter
 fastapi
-uvicorn
-python-multipart
+uvicorn[standard]
 pydantic
+pydantic-settings
+python-multipart
 wetext
 torchcodec
 datasets
