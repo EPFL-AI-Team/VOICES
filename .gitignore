@@ -6,8 +6,7 @@ venv/
 .env
 
 # Data & models 
-ml/data/raw/
-ml/data/processed/
+ml/data/
 *.pt
 *.pth
 *.ckpt
@@ -25,3 +24,7 @@ frontend/build/
 .DS_Store
 *.log
 .vscode/
+
+# Env
+.env
+.env.local

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>VOICES</title>
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+
+    <script>
+      // Pre-paint theme — set data-theme + --accent before React mounts so
+      // there's no flash of the default theme.
+      (function () {
+        try {
+          var raw = localStorage.getItem("voices.tweaks.v4");
+          var t = raw ? JSON.parse(raw) : { accent: "#ff0000", dark: true };
+          document.documentElement.setAttribute(
+            "data-theme",
+            t.dark ? "dark" : "light",
+          );
+          if (t.accent)
+            document.documentElement.style.setProperty("--accent", t.accent);
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
