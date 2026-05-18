@@ -19,3 +19,6 @@ wetext
 torchcodec
 datasets
 pyworld
+pandas
+g2p_en
+nltk

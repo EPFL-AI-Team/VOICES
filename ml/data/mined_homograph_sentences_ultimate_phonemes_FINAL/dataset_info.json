@@ -1,0 +1,35 @@
+{
+  "citation": "",
+  "description": "",
+  "features": {
+    "sample_id": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "origin": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "char": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "homograph": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "homograph_wordid": {
+      "dtype": "string",
+      "_type": "Value"
+    },
+    "phn": {
+      "feature": {
+        "dtype": "string",
+        "_type": "Value"
+      },
+      "_type": "List"
+    }
+  },
+  "homepage": "",
+  "license": ""
+}
