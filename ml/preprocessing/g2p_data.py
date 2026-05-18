@@ -4,8 +4,7 @@ from typing import Sequence
 import torch
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset
-
-from datasets import load_dataset, concatenate_datasets
+from datasets import load_dataset, concatenate_datasets, load_from_disk
 
 from ml.text_processing.text_tokenizer import TextTokenizer
 from ml.text_processing.phoneme_tokenizer import PhonemeTokenizer
@@ -13,12 +12,15 @@ from ml.text_processing.phoneme_tokenizer import PhonemeTokenizer
 
 class LibriG2PDataset(Dataset):
     """
-    Wraps the `flexthink/librig2p-nostress` corpus for contextual G2P training.
+    Wraps the `flexthink/librig2p-nostress` corpus and local homograph data.
+    Uses literal data duplication to achieve desired training distributions
+    so that custom batch samplers can be used downstream.
     """
 
-    HF_DATASET_NAME = "flexthink/librig2p-nostress"
+    HF_DATASET_NAME = "flexthink/librig2p-nostress-space"
     VALID_SPLITS = {"train", "valid", "test"}
     VALID_SOURCES = {"sentence", "lexicon"}
+    MAX_CHAR_LENGTH = 254
 
     def __init__(
         self,
@@ -31,53 +33,58 @@ class LibriG2PDataset(Dataset):
         if split not in self.VALID_SPLITS:
             raise ValueError(f"split must be in {self.VALID_SPLITS}, got '{split}'")
 
-        invalid = set(sources) - self.VALID_SOURCES
-        if invalid:
-            raise ValueError(f"invalid sources {invalid}. Valid: {self.VALID_SOURCES}")
-        if not sources:
-            raise ValueError("sources cannot be empty")
-
         self.grapheme_tokenizer = grapheme_tokenizer
         self.phoneme_tokenizer = phoneme_tokenizer
         self.split = split
         self.sources = tuple(sources)
 
-        loaded = []
+        loaded_datasets = []
+
+        # Helper to filter out long sequences
+        def filter_length(example):
+            return len(example["char"]) <= self.MAX_CHAR_LENGTH
+
+        # Load Hugging Face data
         for source in self.sources:
             split_name = f"{source}_{split}"
-            data_files = (
-                f"hf://datasets/{self.HF_DATASET_NAME}@~parquet/"
-                f"default/{split_name}/*.parquet"
-            )
+            data_files = f"hf://datasets/{self.HF_DATASET_NAME}@~parquet/default/{split_name}/*.parquet"
             ds = load_dataset(
-                "parquet",
-                data_files=data_files,
-                split="train",
-                cache_dir=str(cache_dir) if cache_dir else None,
+                "parquet", 
+                data_files=data_files, 
+                split="train", 
+                cache_dir=str(cache_dir) if cache_dir else None
             )
-            loaded.append(ds)
-            print(f"[LibriG2P] Loaded '{split_name}': {len(ds)} rows")
+            ds = ds.filter(filter_length)
+            loaded_datasets.append(ds)
 
-        self.data = concatenate_datasets(loaded) if len(loaded) > 1 else loaded[0]
+        # Inject and upsample homograph data
+        if split == "train":
+            data_dir = Path(__file__).resolve().parent.parent / "data"
+            ultimate_homo_path = data_dir / "mined_homograph_sentences_ultimate_phonemes_FINAL"
+            
+            # Multiply the dataset to represent ~25% of the total
+            UPSAMPLE_FACTOR = 3 
+            
+            if ultimate_homo_path.exists():
+                ultimate_homo_ds = load_from_disk(str(ultimate_homo_path))
+                ultimate_homo_ds = ultimate_homo_ds.filter(filter_length)
+                
+                for _ in range(UPSAMPLE_FACTOR):
+                    loaded_datasets.append(ultimate_homo_ds)
+                    
+                print(f"[LibriG2P] Injected Homographs: {len(ultimate_homo_ds)} rows (x{UPSAMPLE_FACTOR} Upsampled)")
+            else:
+                print(f"[LibriG2P] Warning: Ultimate homograph data not found at {ultimate_homo_path}. Skipping.")
 
-        expected_cols = {"char", "phn"}
-        missing = expected_cols - set(self.data.column_names)
-        if missing:
-            raise KeyError(
-                f"LibriG2P rows are missing expected columns {missing}. "
-                f"Got columns: {self.data.column_names}. "
-            )
-        print(f"[LibriG2P] Total: {len(self.data)} rows across {self.sources}")
+        self.data = concatenate_datasets(loaded_datasets) if len(loaded_datasets) > 1 else loaded_datasets[0]
+        print(f"[LibriG2P] Total Dataset Size: {len(self.data)} rows.")
 
     def __len__(self) -> int:
         return len(self.data)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         entry = self.data[idx]
-
-     
         src_ids = self.grapheme_tokenizer.encode(entry["char"], max_length=None)
-
         tgt_ids = self.phoneme_tokenizer.encode(entry["phn"], max_length=None)
 
         return (
@@ -87,12 +94,6 @@ class LibriG2PDataset(Dataset):
 
 
 def make_g2p_collate_fn(pad_id: int = 0):
-    """
-    Returns a collate_fn that pads each batch to its own max length.
-
-    Assumes both tokenizers use pad_id = 0 (they do — <pad> is the first
-    special token in both vocabs).
-    """
     def collate(batch):
         srcs, tgts = zip(*batch)
         srcs_padded = pad_sequence(srcs, batch_first=True, padding_value=pad_id)
