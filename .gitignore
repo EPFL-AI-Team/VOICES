@@ -24,3 +24,7 @@ frontend/build/
 .DS_Store
 *.log
 .vscode/
+
+# Env
+.env
+.env.local
