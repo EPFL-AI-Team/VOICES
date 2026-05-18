@@ -32,7 +32,7 @@ def load_model(checkpoint_path: str, device: torch.device):
         num_layers=4,
         d_ff=1024,
         max_seq_length=512,
-        dropout=0.2
+        dropout=0.2,
     )
 
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
@@ -64,7 +64,7 @@ def predict(model, g_tok, p_tok, text: str, device: torch.device) -> str:
     # Decode token IDs back to phoneme strings
     gen_list = generated[0].tolist()
     if p_tok.eos_id in gen_list:
-        gen_list = gen_list[:gen_list.index(p_tok.eos_id)]
+        gen_list = gen_list[: gen_list.index(p_tok.eos_id)]
 
     phonemes = p_tok.decode(gen_list)
     return " ".join(phonemes)
@@ -72,15 +72,15 @@ def predict(model, g_tok, p_tok, text: str, device: torch.device) -> str:
 
 if __name__ == "__main__":
     device = torch.device(
-        "cuda" if torch.cuda.is_available()
-        else "mps" if torch.backends.mps.is_available()
-        else "cpu"
+        "cuda"
+        if torch.cuda.is_available()
+        else "mps" if torch.backends.mps.is_available() else "cpu"
     )
 
     ckpt_path = Path(__file__).parent / "checkpoints" / "best.pt"
     if not ckpt_path.exists():
-        # Fallback to best.pt
-        ckpt_path = Path(__file__).parent / "checkpoints" / "best.pt"
+        # Fallback to last.pt
+        ckpt_path = Path(__file__).parent / "checkpoints" / "last.pt"
     if not ckpt_path.exists():
         print(f"Error: No checkpoint found in {ckpt_path.parent}")
         sys.exit(1)
