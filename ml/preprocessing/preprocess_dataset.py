@@ -9,6 +9,7 @@ from tqdm import tqdm
 
 from ml.preprocessing.audio_preprocessor import AudioPreprocessor
 
+
 def average_by_duration(feature: torch.Tensor, durations: list) -> torch.Tensor:
     """Averages frame-level features into phoneme-level buckets."""
     phoneme_level_feature = []
@@ -18,6 +19,7 @@ def average_by_duration(feature: torch.Tensor, durations: list) -> torch.Tensor:
         phoneme_level_feature.append(frame_slice.mean().item() if len(frame_slice) > 0 else 0.0)
         current_frame += d
     return torch.tensor(phoneme_level_feature, dtype=torch.float32)
+
 
 def build_or_load_vocab(vocab_path: Path) -> dict:
     """Loads an existing vocab or creates a new one with padding/silence defaults."""
@@ -30,23 +32,15 @@ def build_or_load_vocab(vocab_path: Path) -> dict:
 def _process_single_file(args):
     """
     Worker function: processes one (TextGrid, audio) pair.
+    Receives the resolved wav_path directly so workers never touch the filesystem
+    for discovery — only for reading the two files they're assigned.
     Returns raw phoneme strings so the main process can safely build the shared vocab.
-    Each worker instantiates its own AudioPreprocessor to avoid pickling issues.
     """
-    tg_path, audio_dir, train_dir, valid_dir, valid_files_set, dataset_name, target_sr, audio_ext = args
+    tg_path_str, wav_path_str, out_path_str, dataset_name, target_sr = args
 
     preprocessor = AudioPreprocessor(sample_rate=target_sr, hop_length=256)
 
-    file_id = tg_path.stem
-
-    matching_audio = list(audio_dir.rglob(f"{file_id}{audio_ext}"))
-    if not matching_audio:
-        return None  
-
-    wav_path = matching_audio[0]
-    speaker_name = wav_path.parent.name
-
-    tg = textgrid.TextGrid.fromFile(str(tg_path))
+    tg = textgrid.TextGrid.fromFile(tg_path_str)
     phone_tier = tg.tiers[1]
 
     phonemes_raw, durations = [], []
@@ -57,7 +51,7 @@ def _process_single_file(args):
         durations.append(end_frame - start_frame)
         phonemes_raw.append(phone)
 
-    waveform, sr = torchaudio.load(str(wav_path))
+    waveform, sr = torchaudio.load(wav_path_str)
     if sr != target_sr:
         waveform = torchaudio.transforms.Resample(sr, target_sr)(waveform)
 
@@ -77,7 +71,7 @@ def _process_single_file(args):
     phone_pitch = average_by_duration(features["pitch"], durations)
     phone_energy = average_by_duration(features["energy"], durations)
 
-    target_dir = valid_dir if tg_path in valid_files_set else train_dir
+    speaker_name = Path(wav_path_str).parent.name
 
     return {
         "phonemes_raw": phonemes_raw,
@@ -86,7 +80,7 @@ def _process_single_file(args):
         "pitch": phone_pitch,
         "energy": phone_energy,
         "speaker_name": speaker_name,
-        "out_path": str(target_dir / f"{file_id}.pt"),
+        "out_path": out_path_str,
         "dataset_name": dataset_name,
     }
 
@@ -115,36 +109,47 @@ def preprocess_generic_dataset(
     vocab_path = Path(output_dir) / "phoneme_vocab.json"
     vocab = build_or_load_vocab(vocab_path)
 
+    # Build audio lookup dict once in the main process — avoids 40 concurrent rglob calls
+    print("Scanning audio files...")
+    audio_lookup: dict[str, Path] = {f.stem: f for f in audio_dir.rglob(f"*{audio_ext}")}
+    print(f"Found {len(audio_lookup)} audio files.")
+
     textgrid_files = list(textgrid_dir.rglob("*.TextGrid"))
     random.shuffle(textgrid_files)
 
     num_val_files = int(len(textgrid_files) * val_split)
-    valid_files_set = set(textgrid_files[:num_val_files])
+    valid_files_set = set(str(p) for p in textgrid_files[:num_val_files])
 
-    # Use all available CPUs by default
     if num_workers is None:
         num_workers = multiprocessing.cpu_count()
 
     print(f"Preprocessing {len(textgrid_files)} files using {num_workers} parallel workers...")
-
-    worker_args = [
-        (tg_path, audio_dir, train_dir, valid_dir, valid_files_set, dataset_name, target_sr, audio_ext)
-        for tg_path in textgrid_files
-    ]
+    worker_args = []
+    skipped_missing = 0
+    for tg_path in textgrid_files:
+        file_id = tg_path.stem
+        if file_id not in audio_lookup:
+            print(f"Warning: No audio found for {file_id}, skipping.")
+            skipped_missing += 1
+            continue
+        target_dir = valid_dir if str(tg_path) in valid_files_set else train_dir
+        out_path = str(target_dir / f"{file_id}.pt")
+        worker_args.append((str(tg_path), str(audio_lookup[file_id]), out_path, dataset_name, target_sr))
 
     results = []
     with multiprocessing.Pool(processes=num_workers) as pool:
         for result in tqdm(
             pool.imap_unordered(_process_single_file, worker_args),
-            total=len(textgrid_files),
+            total=len(worker_args),
             desc=f"Processing {dataset_name}",
         ):
             results.append(result)
 
-    skipped = 0
+    # Build vocab and write .pt files in the main process — vocab dict is not safe to share
+    skipped_error = 0
     for result in results:
         if result is None:
-            skipped += 1
+            skipped_error += 1
             continue
 
         phonemes_ids = []
@@ -163,7 +168,8 @@ def preprocess_generic_dataset(
             "target_energy": result["energy"],
         }, result["out_path"])
 
-    print(f"Done. Saved {len(results) - skipped} files, skipped {skipped}.")
+    total_skipped = skipped_missing + skipped_error
+    print(f"Done. Saved {len(results) - skipped_error} files, skipped {total_skipped} total.")
 
     with open(vocab_path, 'w', encoding='utf-8') as f:
         json.dump(vocab, f, indent=4)
