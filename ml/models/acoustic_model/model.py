@@ -30,6 +30,12 @@ class AcousticModel(nn.Module):
         """
         Executes the full text-to-spectrogram forward pass.
         """
+        # Expand 2D masks (B, T) to 4D (B, 1, 1, T) for attention broadcasting
+        if src_mask is not None and src_mask.dim() == 2:
+            src_mask = src_mask.unsqueeze(1).unsqueeze(1)
+        if mel_mask is not None and mel_mask.dim() == 2:
+            mel_mask = mel_mask.unsqueeze(1).unsqueeze(1)
+
         # 1. Encode text integers into hidden states
         encoded_text = self.encoder(text_tokens, src_mask)
 
