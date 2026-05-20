@@ -1,27 +1,110 @@
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 from torch.nn.utils.rnn import pad_sequence
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
+import concurrent.futures
 
 class PrecomputedAcousticDataset(Dataset):
     """
     Loads pre-computed text tokens, mel-spectrograms, and prosody targets from disk.
+    Supports in-memory caching to eliminate disk I/O overhead in cluster environments.
     """
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str | Path, cache: bool = True):
         self.data_dir = Path(data_dir)
         self.files = sorted(list(self.data_dir.glob("*.pt")))
+        self.cache = cache
         
         if len(self.files) == 0:
             raise RuntimeError(f"No .pt files found in {data_dir}. Run preprocess_dataset.py first.")
 
+        self.data = []
+        self.lengths = []
+
+        if self.cache:
+            print(f"Pre-loading {len(self.files)} files from {data_dir} into RAM...")
+            
+            with concurrent.futures.ThreadPoolExecutor() as executor:
+                self.data = list(executor.map(lambda f: torch.load(f, weights_only=True), self.files))
+            self.lengths = [item["mel_target"].size(1) for item in self.data]
+        else:
+            print(f"Scanning sequence lengths for {len(self.files)} files in {data_dir}...")
+            for f in self.files:
+                # Load only to extract the sequence length of the mel-spectrogram
+                d = torch.load(f, weights_only=True)
+                self.lengths.append(d["mel_target"].size(1))
+
     def __len__(self) -> int:
         return len(self.files)
 
-    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+    def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
+        if self.cache:
+            return self.data[index]
         # Loads the dictionary saved by the preprocessing script
         # weights_only=True is a modern PyTorch security best practice
-        return torch.load(self.files[idx], weights_only=True)
+        return torch.load(self.files[index], weights_only=True)
+
+
+class DistributedBucketBatchSampler(Sampler):
+    """
+    Groups sequences of similar lengths into batches to minimize padding overhead,
+    while supporting distributed data parallel (DDP) scaling.
+    """
+    def __init__(
+        self,
+        lengths: List[int],
+        batch_size: int,
+        num_replicas: int = 1,
+        rank: int = 0,
+        shuffle: bool = True,
+        drop_last: bool = False,
+        seed: int = 42
+    ):
+        super().__init__()
+        self.lengths = lengths
+        self.batch_size = batch_size
+        self.num_replicas = num_replicas
+        self.rank = rank
+        self.shuffle = shuffle
+        self.drop_last = drop_last
+        self.seed = seed
+        self.epoch = 0
+
+        # Sort indices by sequence length
+        sorted_indices = sorted(range(len(lengths)), key=lambda i: lengths[i])
+
+        # Group indices into batches
+        self.batches = [
+            sorted_indices[i : i + batch_size]
+            for i in range(0, len(sorted_indices), batch_size)
+        ]
+        if self.drop_last and len(self.batches) > 0 and len(self.batches[-1]) < batch_size:
+            self.batches.pop()
+
+    def __iter__(self):
+        import random
+        # Seed generator deterministically based on epoch
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch)
+
+        if self.shuffle:
+            # Deterministic batch shuffle based on PyTorch generator
+            indices = torch.randperm(len(self.batches), generator=g).tolist()
+            shuffled_batches = [self.batches[i] for i in indices]
+        else:
+            shuffled_batches = self.batches
+
+        # Subsample batches for this replica/rank
+        my_batches = shuffled_batches[self.rank :: self.num_replicas]
+
+        for batch in my_batches:
+            yield batch
+
+    def __len__(self) -> int:
+        return (len(self.batches) + self.num_replicas - 1) // self.num_replicas
+
+    def set_epoch(self, epoch: int):
+        self.epoch = epoch
 
 
 def make_acoustic_collate_fn():
@@ -30,7 +113,7 @@ def make_acoustic_collate_fn():
     and generates the boolean src_mask and mel_mask required by the model.
     """
     def collate_fn(batch):
-        # 1. Extract individual items from the batch list
+        # Extract individual items from the batch list
         text_tokens = [b["text_tokens"] for b in batch]
         
         # Mels are shape (80, T). We transpose to (T, 80) for standard sequence padding
@@ -40,7 +123,7 @@ def make_acoustic_collate_fn():
         target_pitch = [b["target_pitch"] for b in batch]
         target_energy = [b["target_energy"] for b in batch]
 
-        # 2. Pad sequences
+        # Pad sequences
         # 0 is assumed to be the padding token ID for text
         text_padded = pad_sequence(text_tokens, batch_first=True, padding_value=0)
         
@@ -51,7 +134,7 @@ def make_acoustic_collate_fn():
         pitch_padded = pad_sequence(target_pitch, batch_first=True, padding_value=0.0)
         energy_padded = pad_sequence(target_energy, batch_first=True, padding_value=0.0)
 
-        # 3. Create Boolean Masks (True = Valid, False = Pad)
+        # Create Boolean Masks (True = Valid, False = Pad)
         src_mask = (text_padded != 0)
         
         # For the mel mask, we calculate the true length of each mel in the batch

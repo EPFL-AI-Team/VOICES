@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from typing import Optional
 
 
 class VariancePredictor(nn.Module):
@@ -37,7 +38,7 @@ class VariancePredictor(nn.Module):
 
         self.linear_layer = nn.Linear(filter_size, 1)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Executes the forward pass of the variance predictor.
 
@@ -114,10 +115,10 @@ class VarianceAdapter(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        src_mask: torch.Tensor = None,
-        target_durations: torch.Tensor = None,
-        target_pitch: torch.Tensor = None,
-        target_energy: torch.Tensor = None,
+        src_mask: Optional[torch.Tensor] = None,
+        target_durations: Optional[torch.Tensor] = None,
+        target_pitch: Optional[torch.Tensor] = None,
+        target_energy: Optional[torch.Tensor] = None,
     ):
         """
         Executes the forward pass, applying teacher forcing if target distributions are provided.

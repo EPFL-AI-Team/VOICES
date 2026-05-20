@@ -1,8 +1,9 @@
 import torch
 import torch.nn as nn
-from typing import Tuple, Dict
+from typing import Tuple, Dict, cast
 from pathlib import Path
 from tqdm import tqdm
+from torch.nn.parallel import DistributedDataParallel
 
 class FastSpeechLoss(nn.Module):
     """Calculates the composite loss for the Acoustic Model."""
@@ -24,23 +25,23 @@ class FastSpeechLoss(nn.Module):
         if mel_mask.dim() == 4:
             mel_mask = mel_mask.squeeze(1).squeeze(1)
 
-        # 1. Mel Spectrogram Loss (L1)
+        # Mel Spectrogram Loss (L1)
         mel_loss = self.l1_loss(mel_pred, mel_target)
         mel_loss = mel_loss.masked_fill(~mel_mask.unsqueeze(-1), 0.0)
         mel_loss = mel_loss.sum() / mel_mask.sum()
 
-        # 2. Duration Loss (MSE in log-domain)
+        # Duration Loss (MSE in log-domain)
         log_dur_target = torch.log(dur_target.float() + 1)
         dur_loss = self.mse_loss(dur_pred, log_dur_target)
         dur_loss = dur_loss.masked_fill(~src_mask, 0.0)
         dur_loss = dur_loss.sum() / src_mask.sum()
 
-        # 3. Pitch Loss (MSE)
+        # Pitch Loss (MSE)
         pitch_loss = self.mse_loss(pitch_pred, pitch_target)
         pitch_loss = pitch_loss.masked_fill(~src_mask, 0.0)
         pitch_loss = pitch_loss.sum() / src_mask.sum()
 
-        # 4. Energy Loss (MSE)
+        # Energy Loss (MSE)
         energy_loss = self.mse_loss(energy_pred, energy_target)
         energy_loss = energy_loss.masked_fill(~src_mask, 0.0)
         energy_loss = energy_loss.sum() / src_mask.sum()
@@ -52,33 +53,40 @@ class FastSpeechLoss(nn.Module):
 class AcousticTrainer:
     def __init__(
         self, model: nn.Module, optimizer: torch.optim.Optimizer,
-        device: str, scheduler=None, ckpt_dir=None
+        device: torch.device, scheduler=None, ckpt_dir=None, rank: int = 0
     ):
-        self.model = model.to(device)
+        self.model: nn.Module = cast(nn.Module, model.to(device))
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.device = device
+        self.rank = rank
+        self.is_main_process = (rank == 0)
+        
         self.scaler = torch.amp.GradScaler(self.device.type)
         self.criterion = FastSpeechLoss().to(device)
 
         self.ckpt_dir = Path(ckpt_dir) if ckpt_dir else None
-        if self.ckpt_dir:
+        if self.ckpt_dir and self.is_main_process:
             self.ckpt_dir.mkdir(parents=True, exist_ok=True)
         self.best_val_loss = float("inf")
 
+    def _log(self, msg: str):
+        if self.is_main_process:
+            print(msg)
+
     def _unpack_batch(self, batch: Dict) -> Tuple:
-        """Moves batch data to device."""
+        """Moves batch data to device. Uses non_blocking=True to overlap copy with compute."""
         return (
-            batch["text_tokens"].to(self.device),
-            batch["src_mask"].to(self.device),
-            batch["mel_target"].to(self.device),
-            batch["mel_mask"].to(self.device),
-            batch["target_durations"].to(self.device),
-            batch["target_pitch"].to(self.device),
-            batch["target_energy"].to(self.device)
+            batch["text_tokens"].to(self.device, non_blocking=True),
+            batch["src_mask"].to(self.device, non_blocking=True),
+            batch["mel_target"].to(self.device, non_blocking=True),
+            batch["mel_mask"].to(self.device, non_blocking=True),
+            batch["target_durations"].to(self.device, non_blocking=True),
+            batch["target_pitch"].to(self.device, non_blocking=True),
+            batch["target_energy"].to(self.device, non_blocking=True)
         )
 
-    def train_step(self, batch: Dict, accumulation_steps: int) -> Dict[str, float]:
+    def train_step(self, batch: Dict, accumulation_steps: int, is_last_step: bool = True) -> Dict[str, float]:
         self.model.train()
         
         text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
@@ -96,7 +104,14 @@ class AcousticTrainer:
             
             loss = total_loss / accumulation_steps
 
-        self.scaler.scale(loss).backward()
+        # Under DDP, skip gradient sync during gradient accumulation steps
+        is_ddp = isinstance(self.model, torch.nn.parallel.DistributedDataParallel)
+        if is_ddp and not is_last_step:
+            ddp_model = cast(DistributedDataParallel, self.model)
+            with ddp_model.no_sync():
+                self.scaler.scale(loss).backward()  # type: ignore
+        else:
+            self.scaler.scale(loss).backward()  # type: ignore
 
         return {
             "total": loss.item() * accumulation_steps,
@@ -124,22 +139,38 @@ class AcousticTrainer:
                 )
             total_loss += loss.item()
 
+        # Gather losses from all ranks if using DDP to log the true val loss
+        if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):
+            loss_tensor = torch.tensor(total_loss, device=self.device)
+            count_tensor = torch.tensor(len(val_loader), device=self.device)
+            torch.distributed.all_reduce(loss_tensor, op=torch.distributed.ReduceOp.SUM)
+            torch.distributed.all_reduce(count_tensor, op=torch.distributed.ReduceOp.SUM)
+            return (loss_tensor / count_tensor).item()
+
         return total_loss / len(val_loader)
 
     def train(self, train_loader, val_loader, epochs: int, accumulation_steps: int = 1, start_epoch: int = 0):
-        print(f"Starting training on {self.device} for {epochs - start_epoch} epochs...")
+        self._log(f"Starting training on {self.device} for {epochs - start_epoch} epochs...")
 
         for epoch in range(start_epoch, epochs):
-            running_loss = 0.0
-            self.optimizer.zero_grad()
+            # Sync sampler epochs for DDP random shuffling
+            if hasattr(train_loader.sampler, "set_epoch"):
+                train_loader.sampler.set_epoch(epoch)
+            elif hasattr(train_loader, "batch_sampler") and hasattr(train_loader.batch_sampler, "set_epoch"):
+                train_loader.batch_sampler.set_epoch(epoch)
 
-            progress_bar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}", leave=False)
+            running_loss = 0.0
+            self.optimizer.zero_grad(set_to_none=True)
+
+            disable_tqdm = not self.is_main_process
+            progress_bar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}", leave=False, disable=disable_tqdm)
 
             for i, batch in enumerate(progress_bar):
-                losses = self.train_step(batch, accumulation_steps)
+                is_last_step = (i + 1) % accumulation_steps == 0 or (i + 1) == len(train_loader)
+                losses = self.train_step(batch, accumulation_steps, is_last_step=is_last_step)
                 running_loss += losses["total"]
                 
-                if (i + 1) % accumulation_steps == 0 or (i + 1) == len(train_loader):
+                if is_last_step:
                     self.scaler.unscale_(self.optimizer)
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                     self.scaler.step(self.optimizer)
@@ -149,23 +180,42 @@ class AcousticTrainer:
                         self.scheduler.step()
                     self.optimizer.zero_grad(set_to_none=True)
                     
-                progress_bar.set_postfix(loss=(running_loss / (i + 1)), mel=losses["mel"])
+                if self.is_main_process:
+                    progress_bar.set_postfix(loss=(running_loss / (i + 1)), mel=losses["mel"])
 
-            avg_train_loss = running_loss / len(train_loader)
+            # Compute actual average train loss across all ranks
+            if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):
+                loss_tensor = torch.tensor(running_loss, device=self.device)
+                count_tensor = torch.tensor(len(train_loader), device=self.device)
+                torch.distributed.all_reduce(loss_tensor, op=torch.distributed.ReduceOp.SUM)
+                torch.distributed.all_reduce(count_tensor, op=torch.distributed.ReduceOp.SUM)
+                avg_train_loss = (loss_tensor / count_tensor).item()
+            else:
+                avg_train_loss = running_loss / len(train_loader)
+
             val_loss = self.evaluate(val_loader)
 
-            print("-" * 50)
-            print(f"Epoch {epoch+1} | Train Loss: {avg_train_loss:.4f} | Val Loss: {val_loss:.4f}")
+            self._log("-" * 50)
+            self._log(f"Epoch {epoch+1} | Train Loss: {avg_train_loss:.4f} | Val Loss: {val_loss:.4f}")
 
-            if self.ckpt_dir:
+            if self.ckpt_dir and self.is_main_process:
                 self._save_checkpoint("last.pt", epoch, val_loss)
                 if val_loss < self.best_val_loss:
                     self.best_val_loss = val_loss
                     self._save_checkpoint("best.pt", epoch, val_loss)
-                    print(f"  -> new best, saved to {self.ckpt_dir}/best.pt")
+                    self._log(f"  -> new best, saved to {self.ckpt_dir}/best.pt")
 
     def _save_checkpoint(self, name: str, epoch: int, val_loss: float):
-        unwrapped_model = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+        if not self.is_main_process or not self.ckpt_dir:
+            return
+        
+        if isinstance(self.model, (DistributedDataParallel, nn.DataParallel)):
+            unwrapped_model = self.model.module
+        else:
+            unwrapped_model = self.model
+            
+        unwrapped_model = cast(nn.Module, unwrapped_model)
+        
         torch.save({
             "epoch": epoch, "val_loss": val_loss,
             "model_state": unwrapped_model.state_dict(),
