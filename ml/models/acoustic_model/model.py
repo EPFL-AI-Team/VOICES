@@ -27,24 +27,34 @@ class AcousticModel(nn.Module):
         target_pitch: torch.Tensor = None,
         target_energy: torch.Tensor = None,
     ):
-        """
-        Executes the full text-to-spectrogram forward pass.
-        """
-        # Expand 2D masks (B, T) to 4D (B, 1, 1, T) for attention broadcasting
+        # 1. Expand 2D masks to 4D for multi-head attention broadcasting
         if src_mask is not None and src_mask.dim() == 2:
             src_mask = src_mask.unsqueeze(1).unsqueeze(1)
         if mel_mask is not None and mel_mask.dim() == 2:
             mel_mask = mel_mask.unsqueeze(1).unsqueeze(1)
 
-        # 1. Encode text integers into hidden states
+        # 2. Encode text
         encoded_text = self.encoder(text_tokens, src_mask)
 
-        # 2. Predict variances, inject embeddings, and expand to frame-length
+        # 3. Variance Adaptation
         regulated_text, p_durations, p_pitch, p_energy = self.variance_adapter(
             encoded_text, src_mask, target_durations, target_pitch, target_energy
         )
 
-        # 3. Decode the expanded states into acoustic features
+        # Align regulated_text temporal length with ground-truth mel_mask length.
+        # F.pad format for 3D tensors: (pad_last_dim_left, pad_last_dim_right, pad_second_last_left, pad_second_last_right)
+        if mel_mask is not None:
+            max_mel_len = mel_mask.shape[-1]
+            reg_len = regulated_text.shape[1]
+
+            if reg_len < max_mel_len:
+                # Pad the time dimension (dim=1) of regulated_text with zeros
+                regulated_text = F.pad(regulated_text, (0, 0, 0, max_mel_len - reg_len))
+            elif reg_len > max_mel_len:
+                # Truncate regulated_text to match
+                regulated_text = regulated_text[:, :max_mel_len, :]
+
+        # 4. Decode
         mel_predictions = self.decoder(regulated_text, mel_mask)
 
         return mel_predictions, p_durations, p_pitch, p_energy
