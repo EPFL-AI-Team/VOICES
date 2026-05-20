@@ -592,3 +592,18 @@ a { color: inherit; text-decoration: none; }
   .team-grid { grid-template-columns: 1fr; }
   .translate-input { font-size: 20px; }
 }
+
+/* Mel spectrogram canvas */
+.mel-canvas {
+  width: 100%;
+  height: 200px;
+  display: block;
+  border-radius: 6px;
+  background: #050309;
+}
+
+/* "Played" bar styling */
+.wave-bar.played {
+  background: var(--accent, currentColor);
+  opacity: 0.85;
+}
