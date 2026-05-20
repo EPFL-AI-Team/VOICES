@@ -6,7 +6,7 @@ import random
 from pathlib import Path
 from tqdm import tqdm
 
-from audio_preprocessor import AudioPreprocessor 
+from ml.preprocessing.audio_preprocessor import AudioPreprocessor
 
 def average_by_duration(feature: torch.Tensor, durations: list) -> torch.Tensor:
     """Averages frame-level features into phoneme-level buckets."""
