@@ -19,13 +19,18 @@ from ml.models.acoustic_model.acoustic_trainer import AcousticTrainer
 from ml.preprocessing.acoustic_data import PrecomputedAcousticDataset, make_acoustic_collate_fn, DistributedBucketBatchSampler
 
 def main():
-    data_root = Path(__file__).parent.parent.parent.parent / "data"
+    # Allow overriding data root via env var so SLURM can point at /scratch
+    _data_root_env = os.environ.get("VOICES_DATA_ROOT")
+    if _data_root_env:
+        data_root = Path(_data_root_env)
+    else:
+        data_root = Path(__file__).parent.parent.parent.parent / "data"
 
     physical_batch_size = 32
     accumulation_steps = 2
     epochs = 1000
     learning_rate = 1e-3
-    num_workers = 4
+    num_workers = 16
     compile_model = True 
     cache_dataset = True  
 
