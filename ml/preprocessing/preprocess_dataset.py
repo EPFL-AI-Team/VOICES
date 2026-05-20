@@ -5,8 +5,7 @@ import numpy as np
 import textgrid
 import json
 import random
-import multiprocessing
-import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from tqdm import tqdm
 
@@ -32,19 +31,30 @@ def build_or_load_vocab(vocab_path: Path) -> dict:
     return {"<PAD>": 0, "sp": 1, "sil": 2}
 
 
-def _process_single_file(args):
+# Shared preprocessor — safe across threads (no mutable state between calls)
+_preprocessor: AudioPreprocessor | None = None
+
+def _get_preprocessor(target_sr: int) -> AudioPreprocessor:
+    global _preprocessor
+    if _preprocessor is None:
+        _preprocessor = AudioPreprocessor(sample_rate=target_sr, hop_length=256)
+    return _preprocessor
+
+
+def _process_single_file(
+    tg_path_str: str,
+    wav_path_str: str,
+    out_path_str: str,
+    dataset_name: str,
+    target_sr: int,
+):
     """
     Worker function: processes one (TextGrid, audio) pair.
-    Receives resolved paths so workers never scan the filesystem.
+    Uses threads — pyworld's C code and PyTorch's ATen ops both release the GIL,
+    so threads give real parallelism without any fork/spawn headaches.
     """
-    tg_path_str, wav_path_str, out_path_str, dataset_name, target_sr = args
-
-    # Prevent OpenMP/MKL thread oversubscription inside workers
-    os.environ["OMP_NUM_THREADS"] = "1"
-    os.environ["MKL_NUM_THREADS"] = "1"
-
     try:
-        preprocessor = AudioPreprocessor(sample_rate=target_sr, hop_length=256)
+        preprocessor = _get_preprocessor(target_sr)
 
         tg = textgrid.TextGrid.fromFile(tg_path_str)
         phone_tier = tg.tiers[1]
@@ -58,7 +68,7 @@ def _process_single_file(args):
             phonemes_raw.append(phone)
 
         audio_np, sr = sf.read(wav_path_str, dtype="float32")
-        waveform = torch.from_numpy(audio_np).unsqueeze(0)  # (1, T)
+        waveform = torch.from_numpy(audio_np).unsqueeze(0)
         if sr != target_sr:
             waveform = F_audio.resample(waveform, sr, target_sr)
 
@@ -103,7 +113,7 @@ def preprocess_generic_dataset(
     audio_ext: str = ".wav",
     target_sr: int = 22050,
     val_split: float = 0.05,
-    num_workers: int | None = None,
+    num_workers: int = 8,
 ):
     random.seed(42)
 
@@ -119,7 +129,6 @@ def preprocess_generic_dataset(
     vocab_path = Path(output_dir) / "phoneme_vocab.json"
     vocab = build_or_load_vocab(vocab_path)
 
-    # Build audio lookup once in the main process
     print("Scanning audio files...")
     audio_lookup: dict[str, Path] = {f.stem: f for f in audio_dir.rglob(f"*{audio_ext}")}
     print(f"Found {len(audio_lookup)} audio files.")
@@ -130,12 +139,8 @@ def preprocess_generic_dataset(
     num_val_files = int(len(textgrid_files) * val_split)
     valid_files_set = set(str(p) for p in textgrid_files[:num_val_files])
 
-    if num_workers is None:
-        num_workers = min(multiprocessing.cpu_count(), 16)
-
-    print(f"Preprocessing {len(textgrid_files)} files using {num_workers} parallel workers...")
-
-    worker_args = []
+    # Build work items, skipping files with no matching audio
+    work_items = []
     skipped_missing = 0
     for tg_path in textgrid_files:
         file_id = tg_path.stem
@@ -145,19 +150,15 @@ def preprocess_generic_dataset(
             continue
         target_dir = valid_dir if str(tg_path) in valid_files_set else train_dir
         out_path = str(target_dir / f"{file_id}.pt")
-        worker_args.append((str(tg_path), str(audio_lookup[file_id]), out_path, dataset_name, target_sr))
+        work_items.append((str(tg_path), str(audio_lookup[file_id]), out_path, dataset_name, target_sr))
 
-    # Use 'spawn' context to avoid fork+PyTorch/OpenMP deadlocks on Linux
-    ctx = multiprocessing.get_context("spawn")
+    print(f"Preprocessing {len(work_items)} files using {num_workers} threads...")
 
     results = []
-    with ctx.Pool(processes=num_workers) as pool:
-        for result in tqdm(
-            pool.imap_unordered(_process_single_file, worker_args),
-            total=len(worker_args),
-            desc=f"Processing {dataset_name}",
-        ):
-            results.append(result)
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        futures = [executor.submit(_process_single_file, *item) for item in work_items]
+        for future in tqdm(as_completed(futures), total=len(futures), desc=f"Processing {dataset_name}"):
+            results.append(future.result())
 
     skipped_error = 0
     for result in results:
