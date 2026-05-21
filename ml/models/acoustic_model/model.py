@@ -27,14 +27,13 @@ class AcousticModel(nn.Module):
         target_pitch: torch.Tensor = None,
         target_energy: torch.Tensor = None,
     ):
-        # 1. Expand 2D masks to 4D for multi-head attention broadcasting
-        if src_mask is not None and src_mask.dim() == 2:
-            src_mask = src_mask.unsqueeze(1).unsqueeze(1)
-        if mel_mask is not None and mel_mask.dim() == 2:
-            mel_mask = mel_mask.unsqueeze(1).unsqueeze(1)
+        # 1. Expand 2D masks to 4D for multi-head attention broadcasting.
+        # Explicitly expand the query dimension (dim=2) to avoid torch.compile / Triton broadcasting bugs.
+        src_mask_4d = src_mask.unsqueeze(1).unsqueeze(2).expand(-1, -1, src_mask.size(1), -1) if (src_mask is not None and src_mask.dim() == 2) else src_mask
+        mel_mask_4d = mel_mask.unsqueeze(1).unsqueeze(2).expand(-1, -1, mel_mask.size(1), -1) if (mel_mask is not None and mel_mask.dim() == 2) else mel_mask
 
         # 2. Encode text
-        encoded_text = self.encoder(text_tokens, src_mask)
+        encoded_text = self.encoder(text_tokens, src_mask_4d)
 
         # 3. Variance Adaptation
         regulated_text, p_durations, p_pitch, p_energy = self.variance_adapter(
@@ -55,6 +54,6 @@ class AcousticModel(nn.Module):
                 regulated_text = regulated_text[:, :max_mel_len, :]
 
         # 4. Decode
-        mel_predictions = self.decoder(regulated_text, mel_mask)
+        mel_predictions = self.decoder(regulated_text, mel_mask_4d)
 
         return mel_predictions, p_durations, p_pitch, p_energy
