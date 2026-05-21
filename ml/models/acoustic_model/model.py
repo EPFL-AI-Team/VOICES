@@ -1,6 +1,8 @@
 import torch
 import torch.nn as nn
 
+from typing import Optional
+
 from .text_encoder import TextEncoder
 from .variance_adapter import VarianceAdapter
 from .mel_decoder import MelDecoder
@@ -22,10 +24,10 @@ class AcousticModel(nn.Module):
         self,
         text_tokens: torch.Tensor,
         src_mask: torch.Tensor,
-        mel_mask: torch.Tensor = None,
-        target_durations: torch.Tensor = None,
-        target_pitch: torch.Tensor = None,
-        target_energy: torch.Tensor = None,
+        mel_mask: Optional[torch.Tensor] = None,
+        target_durations: Optional[torch.Tensor] = None,
+        target_pitch: Optional[torch.Tensor] = None,
+        target_energy: Optional[torch.Tensor] = None,
     ):
         # 1. Expand 2D masks to 4D for multi-head attention broadcasting.
         # Explicitly expand the query dimension (dim=2) to avoid torch.compile / Triton broadcasting bugs.
