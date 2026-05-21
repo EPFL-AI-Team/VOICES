@@ -2,11 +2,15 @@
 Train HiFi-GAN on a union of TTS datasets.
 
 Run: python -m ml.models.hifigan.train_hifigan
+
+Resumes automatically from checkpoints/last.pt if present, so a session that
+hits a wall-clock limit can be continued by simply re-running this script.
 """
 
 import sys
 from pathlib import Path
 import torch
+import torchaudio
 from torch.utils.data import ConcatDataset, DataLoader, random_split
 
 project_root = Path(__file__).resolve().parent.parent.parent.parent
@@ -21,6 +25,31 @@ from ml.models.hifigan.discriminators import (
     MultiScaleDiscriminator,
 )
 from ml.models.hifigan.trainer import HiFiGANTrainer
+
+
+@torch.no_grad()
+def dump_samples(trainer, audio_subset, indices, sample_rate, out_dir):
+    """Generate audio for a few fixed clips so training progress is audible.
+
+    Writes <out_dir>/sample_k.wav for each clip, and the ground-truth waveform
+    once under <samples>/ground_truth/ for A/B comparison.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    gt_dir = out_dir.parent / "ground_truth"
+    gt_dir.mkdir(parents=True, exist_ok=True)
+
+    trainer.generator.eval()
+    for k, idx in enumerate(indices):
+        waveform = audio_subset[idx]["waveform"]  # (1, T) — raw natural audio
+        mel = trainer._compute_mel(waveform.to(trainer.device))  # (1, 80, frames)
+        with torch.amp.autocast(trainer.amp_device, enabled=trainer.use_amp):
+            audio_fake = trainer.generator(mel)
+        audio_fake = audio_fake.squeeze(0)[..., : waveform.size(-1)].float().cpu()
+        torchaudio.save(str(out_dir / f"sample_{k}.wav"), audio_fake, sample_rate)
+
+        gt_path = gt_dir / f"sample_{k}.wav"
+        if not gt_path.exists():
+            torchaudio.save(str(gt_path), waveform.cpu(), sample_rate)
 
 
 def main():
@@ -38,16 +67,20 @@ def main():
     learning_rate = 2e-4
     adam_betas = (0.8, 0.99)
     lr_decay = 0.999
-    total_steps = 1_000_000
+    total_steps = 200_000        # ceiling; one V100 / ~10h session reaches ~100-150k
     log_every = 100
     val_every = 5000
-    save_every = 10_000
-    sched_every = 5000  # scheduler step cadence; reference uses per-epoch
+    save_last_every = 2000       # frequent full last.pt (~1 GB) — resume after a kill
+    save_archive_every = 20_000  # archival generator-only step_*.pt (~55 MB each)
+    sched_every = 5000           # scheduler step cadence; reference uses per-epoch
+    num_workers = 8
 
     # Mel/audio config (MUST match audio_preprocessor.py)
     sample_rate, n_mels, n_fft, hop_length, win_length = 22050, 80, 1024, 256, 1024
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
     print(f"Device: {device}")
 
     # ----- Datasets -----
@@ -85,7 +118,7 @@ def main():
         VocoderDataset(train_src, **common),
         batch_size=batch_size,
         shuffle=True,
-        num_workers=4,
+        num_workers=num_workers,
         pin_memory=True,
         collate_fn=vocoder_collate_fn,
         drop_last=True,
@@ -132,12 +165,15 @@ def main():
         ckpt_dir=Path(__file__).parent / "checkpoints",
     )
 
-    # Optional resume:
-    # if (trainer.ckpt_dir / "last.pt").exists():
-    #     trainer.load_checkpoint(trainer.ckpt_dir / "last.pt")
-    #     print(f"Resumed from step {trainer.step}")
+    # Resume from the latest checkpoint if one exists (10h sessions won't finish).
+    if (trainer.ckpt_dir / "last.pt").exists():
+        trainer.load_checkpoint(trainer.ckpt_dir / "last.pt")
+        print(f"Resumed from step {trainer.step}")
 
-    print(f"Starting training for {total_steps} steps")
+    # Fixed clips dumped as audio at every validation so progress can be heard.
+    sample_indices = list(range(min(3, len(val_src))))
+
+    print(f"Training to {total_steps} steps (currently at {trainer.step})")
     train_iter = iter(train_loader)
     running = {}
 
@@ -162,10 +198,19 @@ def main():
 
         if trainer.step % val_every == 0:
             print(f"  val mel L1: {trainer.evaluate(val_loader):.4f}")
+            dump_samples(
+                trainer,
+                val_src,
+                sample_indices,
+                sample_rate,
+                trainer.ckpt_dir / "samples" / f"step_{trainer.step:07d}",
+            )
 
-        if trainer.step % save_every == 0:
-            trainer.save_checkpoint(f"step_{trainer.step:07d}.pt")
+        if trainer.step % save_last_every == 0:
             trainer.save_checkpoint("last.pt")
+
+        if trainer.step % save_archive_every == 0:
+            trainer.save_checkpoint(f"step_{trainer.step:07d}.pt", generator_only=True)
 
         if trainer.step % sched_every == 0:
             sched_g.step()

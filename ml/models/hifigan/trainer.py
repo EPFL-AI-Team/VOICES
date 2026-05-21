@@ -4,6 +4,7 @@ import torch
 import torchaudio.transforms as T
 from pathlib import Path
 
+from ml.preprocessing.vocoder_data import apply_preemphasis
 from .losses import (
     feature_matching_loss,
     discriminator_loss,
@@ -30,6 +31,7 @@ class HiFiGANTrainer:
         win_length=1024,
         mel_loss_weight=45.0,
         fm_loss_weight=2.0,
+        pre_emphasis=0.97,
         ckpt_dir=None,
     ):
         self.generator = generator.to(device)
@@ -53,6 +55,15 @@ class HiFiGANTrainer:
 
         self.mel_loss_weight = mel_loss_weight
         self.fm_loss_weight = fm_loss_weight
+        # Pre-emphasis is applied before every mel computation so the mel of the
+        # generated audio lives in the same domain as mel_real (which the dataset
+        # also builds from the pre-emphasized waveform).
+        self.pre_emphasis = pre_emphasis
+
+        # Mixed precision — enabled on CUDA only; a no-op on CPU/MPS.
+        self.amp_device = "cuda" if device.type == "cuda" else "cpu"
+        self.use_amp = device.type == "cuda"
+        self.scaler = torch.amp.GradScaler(self.amp_device, enabled=self.use_amp)
 
         self.ckpt_dir = Path(ckpt_dir) if ckpt_dir else None
         if self.ckpt_dir:
@@ -61,8 +72,14 @@ class HiFiGANTrainer:
         self.step = 0
 
     def _compute_mel(self, audio):
+        """Log-mel (dB) of the pre-emphasized audio — same domain as mel_real.
+
+        Always runs in fp32 (STFT is unstable in fp16), so it is safe to call on
+        autocast (fp16) generator output.
+        """
         if audio.dim() == 3:
             audio = audio.squeeze(1)
+        audio = apply_preemphasis(audio.float(), self.pre_emphasis)
         return self.amp_to_db(self.mel_transform(audio))
 
     def train_step(self, mel_real, audio_real):
@@ -75,36 +92,43 @@ class HiFiGANTrainer:
 
         # Generator output may exceed audio_real by 1 frame's worth of samples
         # due to torchaudio's center=True framing; crop to match.
-        audio_fake = self.generator(mel_real)
-        audio_fake = audio_fake[..., : audio_real.size(-1)]
+        with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
+            audio_fake = self.generator(mel_real)
+        audio_fake = audio_fake[..., : audio_real.size(-1)].float()
 
         # ----- Discriminator step -----
-        self.optim_d.zero_grad()
-        y_df_r, y_df_g, _, _ = self.mpd(audio_real, audio_fake.detach())
-        y_ds_r, y_ds_g, _, _ = self.msd(audio_real, audio_fake.detach())
-        loss_d = discriminator_loss(y_df_r, y_df_g) + discriminator_loss(y_ds_r, y_ds_g)
-        loss_d.backward()
-        self.optim_d.step()
+        self.optim_d.zero_grad(set_to_none=True)
+        with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
+            y_df_r, y_df_g, _, _ = self.mpd(audio_real, audio_fake.detach())
+            y_ds_r, y_ds_g, _, _ = self.msd(audio_real, audio_fake.detach())
+            loss_d = discriminator_loss(y_df_r, y_df_g) + discriminator_loss(
+                y_ds_r, y_ds_g
+            )
+        self.scaler.scale(loss_d).backward()
+        self.scaler.step(self.optim_d)
 
         # ----- Generator step -----
-        self.optim_g.zero_grad()
+        self.optim_g.zero_grad(set_to_none=True)
+        # Mel loss in fp32; pre-emphasis applied so this matches mel_real's domain.
         mel_fake = self._compute_mel(audio_fake)
         min_len = min(mel_fake.size(-1), mel_real.size(-1))
         loss_mel_val = mel_loss(mel_real[..., :min_len], mel_fake[..., :min_len])
 
-        y_df_r, y_df_g, fmap_f_r, fmap_f_g = self.mpd(audio_real, audio_fake)
-        y_ds_r, y_ds_g, fmap_s_r, fmap_s_g = self.msd(audio_real, audio_fake)
-        loss_fm = feature_matching_loss(fmap_f_r, fmap_f_g) + feature_matching_loss(
-            fmap_s_r, fmap_s_g
-        )
-        loss_adv = generator_loss(y_df_g) + generator_loss(y_ds_g)
+        with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
+            y_df_r, y_df_g, fmap_f_r, fmap_f_g = self.mpd(audio_real, audio_fake)
+            y_ds_r, y_ds_g, fmap_s_r, fmap_s_g = self.msd(audio_real, audio_fake)
+            loss_fm = feature_matching_loss(fmap_f_r, fmap_f_g) + feature_matching_loss(
+                fmap_s_r, fmap_s_g
+            )
+            loss_adv = generator_loss(y_df_g) + generator_loss(y_ds_g)
         loss_g = (
-            loss_adv
-            + self.fm_loss_weight * loss_fm
+            loss_adv.float()
+            + self.fm_loss_weight * loss_fm.float()
             + self.mel_loss_weight * loss_mel_val
         )
-        loss_g.backward()
-        self.optim_g.step()
+        self.scaler.scale(loss_g).backward()
+        self.scaler.step(self.optim_g)
+        self.scaler.update()
 
         self.step += 1
         return {
@@ -124,16 +148,26 @@ class HiFiGANTrainer:
                 break
             mel_real = mel_real.to(self.device)
             audio_real = audio_real.to(self.device).unsqueeze(1)
-            audio_fake = self.generator(mel_real)[..., : audio_real.size(-1)]
+            with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
+                audio_fake = self.generator(mel_real)
+            audio_fake = audio_fake[..., : audio_real.size(-1)]
             mel_fake = self._compute_mel(audio_fake)
             ml = min(mel_fake.size(-1), mel_real.size(-1))
             total += mel_loss(mel_real[..., :ml], mel_fake[..., :ml]).item()
             n += 1
         return total / max(n, 1)
 
-    def save_checkpoint(self, name):
+    def save_checkpoint(self, name, generator_only=False):
         if not self.ckpt_dir:
             return
+        if generator_only:
+            # Archival / inference checkpoint — generator weights only (~55 MB).
+            torch.save(
+                {"step": self.step, "generator": self.generator.state_dict()},
+                self.ckpt_dir / name,
+            )
+            return
+        # Full checkpoint — everything needed to resume training (~1 GB).
         torch.save(
             {
                 "step": self.step,
@@ -144,6 +178,7 @@ class HiFiGANTrainer:
                 "optim_d": self.optim_d.state_dict(),
                 "sched_g": self.sched_g.state_dict(),
                 "sched_d": self.sched_d.state_dict(),
+                "scaler": self.scaler.state_dict(),
             },
             self.ckpt_dir / name,
         )
@@ -158,3 +193,5 @@ class HiFiGANTrainer:
         self.optim_d.load_state_dict(ckpt["optim_d"])
         self.sched_g.load_state_dict(ckpt["sched_g"])
         self.sched_d.load_state_dict(ckpt["sched_d"])
+        if "scaler" in ckpt:
+            self.scaler.load_state_dict(ckpt["scaler"])
