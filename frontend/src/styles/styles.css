@@ -38,6 +38,7 @@ html, body {
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
 }
 
 body {
@@ -66,6 +67,10 @@ a { color: inherit; text-decoration: none; }
   display: flex;
   align-items: center;
   gap: 12px;
+}
+.nav-logo {
+  width: 120px;
+  height: 44px;
 }
 .nav-mark {
   justify-self: center;
@@ -585,10 +590,91 @@ a { color: inherit; text-decoration: none; }
   text-transform: lowercase;
 }
 
+/* Mel spectrogram canvas */
+.mel-canvas {
+  width: 100%;
+  height: 200px;
+  display: block;
+  border-radius: 6px;
+  background: #050309;
+}
+
+/* "Played" bar styling */
+.wave-bar.played {
+  background: var(--accent, currentColor);
+  opacity: 0.85;
+}
+
+/* — Responsive ———————————————————————————————————————— */
+
+/* Narrow desktop / tablet — just tighten the nav gutters. */
+@media (max-width: 900px) {
+  .nav { padding: 16px 24px; gap: 20px; }
+}
+
+/* Tablet portrait & phone landscape. */
 @media (max-width: 720px) {
-  .nav { padding: 18px 24px; }
-  .demo { padding: 60px 24px; }
-  .team { padding: 60px 24px; }
+  .nav {
+    grid-template-columns: auto 1fr;
+    gap: 16px;
+    padding: 14px 20px;
+    min-height: 60px;
+  }
+  /* The logos carry the brand here; the wordmark would crowd the row. */
+  .nav-mark { display: none; }
+  .nav-logo { width: 90px; height: 34px; }
+  .nav-links { font-size: 15px; gap: 22px; }
+
+  .demo { padding: 52px 20px 44px; gap: 28px; }
+  .demo-tag { font-size: clamp(30px, 7.5vw, 46px); }
+
+  .translate-hd { padding: 9px 14px; flex-wrap: wrap; gap: 6px 14px; }
+  .translate-input {
+    font-size: 19px;
+    padding: 22px 18px 18px;
+    min-height: 104px;
+  }
+  .translate-foot { padding: 10px 10px 10px 16px; }
+
+  .team { padding: 44px 20px 28px; }
   .team-grid { grid-template-columns: 1fr; }
-  .translate-input { font-size: 20px; }
+  .avatar.has-photo { width: 132px; height: 132px; }
+
+  .stage-card { padding: 16px; }
+  .stage-label { flex-wrap: wrap; gap: 6px 12px; }
+  .mel-canvas { height: 180px; }
+}
+
+/* Phone portrait. */
+@media (max-width: 480px) {
+  .nav { padding: 12px 16px; gap: 12px; }
+  .nav-left { gap: 8px; }
+  .nav-logo { width: 76px; height: 30px; }
+  .nav-links { font-size: 14px; gap: 16px; }
+
+  .demo { padding: 36px 16px 36px; gap: 22px; }
+  .demo-tag { font-size: clamp(25px, 8vw, 34px); }
+
+  .translate-hd { gap: 6px 12px; }
+  .translate-input {
+    font-size: 17px;
+    padding: 18px 16px 16px;
+    min-height: 92px;
+  }
+
+  .chips { gap: 6px; }
+  .chip { font-size: 13.5px; padding: 7px 13px; }
+
+  .phonemes { font-size: 16px; word-spacing: 2px; }
+  .phoneme-word { margin-right: 9px; }
+
+  .mel-canvas { height: 150px; }
+
+  .team { padding: 30px 16px 24px; }
+  .member { padding: 18px 16px; gap: 16px; }
+  .avatar.has-photo { width: 88px; height: 88px; }
+  .member-name { font-size: 18px; }
+  .member-role { font-size: 13px; }
+
+  .audio-meta { min-width: 48px; font-size: 11.5px; }
 }
