@@ -464,6 +464,7 @@ class TTSPipeline:
         self.stress_aligner = StressAligner()
 
         # 2. Acoustic
+        self.acoustic: AcousticStage
         if config.acoustic_backend == "nemo":
             self.acoustic = NeMoAcoustic(
                 our_g2p=self.g2p,
@@ -480,6 +481,7 @@ class TTSPipeline:
             raise ValueError(f"Unknown acoustic_backend: {config.acoustic_backend!r}")
 
         # 3. Vocoder
+        self.vocoder: VocoderStage
         if config.vocoder_backend == "nemo":
             self.vocoder = NeMoVocoder(self.device)
         elif config.vocoder_backend == "ours":
