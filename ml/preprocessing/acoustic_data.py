@@ -127,8 +127,8 @@ def make_acoustic_collate_fn():
         # 0 is assumed to be the padding token ID for text
         text_padded = pad_sequence(text_tokens, batch_first=True, padding_value=0)
         
-        # Pad mels and transpose back to (B, 80, max_mel_len)
-        mel_padded = pad_sequence(mel_targets, batch_first=True, padding_value=0.0).transpose(1, 2) 
+        # Pad mels (B, max_mel_len, 80)
+        mel_padded = pad_sequence(mel_targets, batch_first=True, padding_value=0.0) 
         
         dur_padded = pad_sequence(target_durations, batch_first=True, padding_value=0)
         pitch_padded = pad_sequence(target_pitch, batch_first=True, padding_value=0.0)
@@ -139,7 +139,7 @@ def make_acoustic_collate_fn():
         
         # For the mel mask, we calculate the true length of each mel in the batch
         mel_lengths = torch.tensor([m.size(0) for m in mel_targets])
-        max_mel_len = mel_padded.size(2)
+        max_mel_len = mel_padded.size(1)
         mel_mask = torch.arange(max_mel_len).expand(len(mel_lengths), max_mel_len) < mel_lengths.unsqueeze(1)
 
         return {
