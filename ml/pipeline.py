@@ -311,8 +311,7 @@ class NeMoAcoustic(AcousticStage):
 
 class OurAcoustic(AcousticStage):
     """
-    Our FastSpeech-style acoustic model. Skeleton in place; raises until a
-    trained checkpoint is provided. Once trained:
+    Our FastSpeech-style acoustic model. Once trained:
       1. drop the checkpoint at the configured path,
       2. flip ACOUSTIC_BACKEND="ours",
       3. restart the server.
@@ -331,6 +330,7 @@ class OurAcoustic(AcousticStage):
                 )
             )
         from ml.models.acoustic_model.model import AcousticModel
+        import json
 
         self.tokenizer = phoneme_tokenizer
         self.device = device
@@ -338,9 +338,32 @@ class OurAcoustic(AcousticStage):
             vocab_size=phoneme_tokenizer.vocab_size, d_model=256, num_mels=80
         )
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
-        self.model.load_state_dict(ckpt["model_state"])
+        
+        # Strip torch.compile prefix '_orig_mod.' if present in state dict
+        state_dict = ckpt["model_state"]
+        clean_state_dict = {}
+        for k, v in state_dict.items():
+            if k.startswith("_orig_mod."):
+                clean_state_dict[k[10:]] = v
+            else:
+                clean_state_dict[k] = v
+
+        self.model.load_state_dict(clean_state_dict)
         self.model.to(device).eval()
         logger.info("Loaded OurAcoustic checkpoint from %s", checkpoint_path)
+
+        # Load normalization stats from same directory
+        self.stats = None
+        stats_path = checkpoint_path.parent / "stats.json"
+        if stats_path.exists():
+            try:
+                with open(stats_path, "r") as f:
+                    self.stats = json.load(f)
+                logger.info("Loaded acoustic normalization stats from %s", stats_path)
+            except Exception as e:
+                logger.error("Failed to load acoustic normalization stats: %s", e)
+        else:
+            logger.warning("No stats.json found next to acoustic checkpoint! Predictions will not be denormalized.")
 
     @torch.no_grad()
     def run(self, text: str, g2p_output: G2POutput) -> torch.Tensor:
@@ -352,7 +375,12 @@ class OurAcoustic(AcousticStage):
         src = torch.tensor([ids], dtype=torch.long, device=self.device)
         src_mask = (src != self.tokenizer.pad_id).unsqueeze(1).unsqueeze(1)
         mel, *_ = self.model(src, src_mask=src_mask)
-        # Our model outputs (B, T_frames, n_mels) — transpose to NeMo convention.
+        
+        # Denormalize predictions using stats.json
+        if self.stats is not None:
+            mel = (mel * self.stats["mel_std"]) + self.stats["mel_mean"]
+
+        # Our model outputs (B, T_frames, n_mels) — transpose to NeMo convention (B, n_mels, T_frames).
         return mel.transpose(1, 2)
 
 
