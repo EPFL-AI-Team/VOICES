@@ -16,7 +16,7 @@ if str(project_root) not in sys.path:
 
 from ml.models.acoustic_model.model import AcousticModel
 from ml.models.acoustic_model.acoustic_trainer import AcousticTrainer
-from ml.preprocessing.acoustic_data import PrecomputedAcousticDataset, make_acoustic_collate_fn, DistributedBucketBatchSampler
+from ml.preprocessing.acoustic_data import PrecomputedAcousticDataset, acoustic_collate_fn, DistributedBucketBatchSampler
 
 def main():
     # Allow overriding data root via env var so SLURM can point at /scratch
@@ -67,22 +67,39 @@ def main():
     ckpt_dir = Path(__file__).parent / "checkpoints_acoustic"
     stats_path = ckpt_dir / "stats.json"
     
+    stats = None
+    
     if is_main_process:
         print("Computing training dataset statistics for normalization...")
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         if cache_dataset:
-            # Concatenate all valid items to compute stats
-            all_mels = torch.cat([item["mel_target"] for item in train_dataset.data], dim=1)
-            all_pitch = torch.cat([item["target_pitch"] for item in train_dataset.data])
-            all_energy = torch.cat([item["target_energy"] for item in train_dataset.data])
+            mel_sum, mel_sq_sum, mel_count = 0.0, 0.0, 0
+            pitch_sum, pitch_sq_sum, pitch_count = 0.0, 0.0, 0
+            energy_sum, energy_sq_sum, energy_count = 0.0, 0.0, 0
+            
+            for item in train_dataset.data:
+                m = item["mel_target"]
+                mel_sum += m.sum().item()
+                mel_sq_sum += (m ** 2).sum().item()
+                mel_count += m.numel()
+                
+                p = item["target_pitch"]
+                pitch_sum += p.sum().item()
+                pitch_sq_sum += (p ** 2).sum().item()
+                pitch_count += p.numel()
+                
+                e = item["target_energy"]
+                energy_sum += e.sum().item()
+                energy_sq_sum += (e ** 2).sum().item()
+                energy_count += e.numel()
             
             stats = {
-                "mel_mean": all_mels.mean().item(),
-                "mel_std": all_mels.std().item(),
-                "pitch_mean": all_pitch.mean().item(),
-                "pitch_std": all_pitch.std().item(),
-                "energy_mean": all_energy.mean().item(),
-                "energy_std": all_energy.std().item(),
+                "mel_mean": mel_sum / mel_count,
+                "mel_std": (mel_sq_sum / mel_count - (mel_sum / mel_count)**2)**0.5,
+                "pitch_mean": pitch_sum / pitch_count,
+                "pitch_std": (pitch_sq_sum / pitch_count - (pitch_sum / pitch_count)**2)**0.5,
+                "energy_mean": energy_sum / energy_count,
+                "energy_std": (energy_sq_sum / energy_count - (energy_sum / energy_count)**2)**0.5,
             }
             with open(stats_path, "w") as f:
                 json.dump(stats, f)
@@ -90,12 +107,15 @@ def main():
         else:
             if not stats_path.exists():
                 raise RuntimeError("cache_dataset=False but stats.json is missing! Run with cache=True first to generate stats.")
+            with open(stats_path, "r") as f:
+                stats = json.load(f)
                 
     if ddp:
-        dist.barrier()  # Wait for main process to save stats
+        stats_list = [stats] if is_main_process else [None]
+        dist.broadcast_object_list(stats_list, src=0)
+        stats = stats_list[0]
         
-    with open(stats_path, "r") as f:
-        stats = json.load(f)
+    assert stats is not None, "Failed to broadcast or load stats!"
         
     # Apply to datasets
     train_dataset.stats = stats
@@ -112,7 +132,7 @@ def main():
             item["mel_target"] = (item["mel_target"] - stats["mel_mean"]) / (stats["mel_std"] + 1e-8)
             item["target_pitch"] = (item["target_pitch"] - stats["pitch_mean"]) / (stats["pitch_std"] + 1e-8)
             item["target_energy"] = (item["target_energy"] - stats["energy_mean"]) / (stats["energy_std"] + 1e-8)
-    collate_fn = make_acoustic_collate_fn()
+    collate_fn = acoustic_collate_fn
 
     # Sequence-length bucket samplers (minimizes padding, scales with DDP)
     train_sampler = DistributedBucketBatchSampler(
@@ -207,8 +227,8 @@ def main():
     ckpt_dir = Path(__file__).parent / "checkpoints_acoustic"
 
     # Add a OneCycleLR scheduler for warmup and cosine decay
-    steps_per_epoch = len(train_loader) // accumulation_steps
-    # If len(train_loader) < accumulation_steps, steps_per_epoch might be 0. Ensure at least 1.
+    import math
+    steps_per_epoch = math.ceil(len(train_loader) / accumulation_steps)
     steps_per_epoch = max(1, steps_per_epoch)
     
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
