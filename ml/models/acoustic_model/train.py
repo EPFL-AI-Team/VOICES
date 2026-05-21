@@ -124,13 +124,6 @@ def main():
         num_mels=80
     ).to(device)
 
-    if ddp:
-        model = DDP(model, device_ids=[local_rank], output_device=local_rank)
-    elif torch.cuda.device_count() > 1:
-        if is_main_process:
-            print(f"Utilizing {torch.cuda.device_count()} GPUs via DataParallel.")
-        model = nn.DataParallel(model)
-
     if compile_model:
         if hasattr(torch, "compile"):
             if is_main_process:
@@ -138,6 +131,13 @@ def main():
             model = torch.compile(model)  # type: ignore
         elif is_main_process:
             print("Warning: torch.compile() is not supported on this version of PyTorch.")
+
+    if ddp:
+        model = DDP(model, device_ids=[local_rank], output_device=local_rank)
+    elif torch.cuda.device_count() > 1:
+        if is_main_process:
+            print(f"Utilizing {torch.cuda.device_count()} GPUs via DataParallel.")
+        model = nn.DataParallel(model)
 
     # Optimizer with fused CUDA kernel optimization
     fused_opt = False
