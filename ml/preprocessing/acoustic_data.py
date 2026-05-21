@@ -10,10 +10,11 @@ class PrecomputedAcousticDataset(Dataset):
     Loads pre-computed text tokens, mel-spectrograms, and prosody targets from disk.
     Supports in-memory caching to eliminate disk I/O overhead in cluster environments.
     """
-    def __init__(self, data_dir: str | Path, cache: bool = True):
+    def __init__(self, data_dir: str | Path, cache: bool = True, stats: dict | None = None):
         self.data_dir = Path(data_dir)
         self.files = sorted(list(self.data_dir.glob("*.pt")))
         self.cache = cache
+        self.stats = stats
         
         if len(self.files) == 0:
             raise RuntimeError(f"No .pt files found in {data_dir}. Run preprocess_dataset.py first.")
@@ -42,7 +43,14 @@ class PrecomputedAcousticDataset(Dataset):
             return self.data[index]
         # Loads the dictionary saved by the preprocessing script
         # weights_only=True is a modern PyTorch security best practice
-        return torch.load(self.files[index], weights_only=True)
+        item = torch.load(self.files[index], weights_only=True)
+        
+        if self.stats is not None:
+            item["mel_target"] = (item["mel_target"] - self.stats["mel_mean"]) / (self.stats["mel_std"] + 1e-8)
+            item["target_pitch"] = (item["target_pitch"] - self.stats["pitch_mean"]) / (self.stats["pitch_std"] + 1e-8)
+            item["target_energy"] = (item["target_energy"] - self.stats["energy_mean"]) / (self.stats["energy_std"] + 1e-8)
+            
+        return item
 
 
 class DistributedBucketBatchSampler(Sampler):

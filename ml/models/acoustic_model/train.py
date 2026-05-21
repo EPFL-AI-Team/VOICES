@@ -63,6 +63,55 @@ def main():
         
     train_dataset = PrecomputedAcousticDataset(data_root / "train", cache=cache_dataset)
     val_dataset = PrecomputedAcousticDataset(data_root / "valid", cache=cache_dataset)
+    
+    ckpt_dir = Path(__file__).parent / "checkpoints_acoustic"
+    stats_path = ckpt_dir / "stats.json"
+    
+    if is_main_process:
+        print("Computing training dataset statistics for normalization...")
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        if cache_dataset:
+            # Concatenate all valid items to compute stats
+            all_mels = torch.cat([item["mel_target"] for item in train_dataset.data], dim=1)
+            all_pitch = torch.cat([item["target_pitch"] for item in train_dataset.data])
+            all_energy = torch.cat([item["target_energy"] for item in train_dataset.data])
+            
+            stats = {
+                "mel_mean": all_mels.mean().item(),
+                "mel_std": all_mels.std().item(),
+                "pitch_mean": all_pitch.mean().item(),
+                "pitch_std": all_pitch.std().item(),
+                "energy_mean": all_energy.mean().item(),
+                "energy_std": all_energy.std().item(),
+            }
+            with open(stats_path, "w") as f:
+                json.dump(stats, f)
+            print("Saved global dataset stats to", stats_path)
+        else:
+            if not stats_path.exists():
+                raise RuntimeError("cache_dataset=False but stats.json is missing! Run with cache=True first to generate stats.")
+                
+    if ddp:
+        dist.barrier()  # Wait for main process to save stats
+        
+    with open(stats_path, "r") as f:
+        stats = json.load(f)
+        
+    # Apply to datasets
+    train_dataset.stats = stats
+    val_dataset.stats = stats
+    
+    if cache_dataset:
+        if is_main_process:
+            print("Applying normalization to cached datasets in RAM...")
+        for item in train_dataset.data:
+            item["mel_target"] = (item["mel_target"] - stats["mel_mean"]) / (stats["mel_std"] + 1e-8)
+            item["target_pitch"] = (item["target_pitch"] - stats["pitch_mean"]) / (stats["pitch_std"] + 1e-8)
+            item["target_energy"] = (item["target_energy"] - stats["energy_mean"]) / (stats["energy_std"] + 1e-8)
+        for item in val_dataset.data:
+            item["mel_target"] = (item["mel_target"] - stats["mel_mean"]) / (stats["mel_std"] + 1e-8)
+            item["target_pitch"] = (item["target_pitch"] - stats["pitch_mean"]) / (stats["pitch_std"] + 1e-8)
+            item["target_energy"] = (item["target_energy"] - stats["energy_mean"]) / (stats["energy_std"] + 1e-8)
     collate_fn = make_acoustic_collate_fn()
 
     # Sequence-length bucket samplers (minimizes padding, scales with DDP)
@@ -157,9 +206,23 @@ def main():
 
     ckpt_dir = Path(__file__).parent / "checkpoints_acoustic"
 
+    # Add a OneCycleLR scheduler for warmup and cosine decay
+    steps_per_epoch = len(train_loader) // accumulation_steps
+    # If len(train_loader) < accumulation_steps, steps_per_epoch might be 0. Ensure at least 1.
+    steps_per_epoch = max(1, steps_per_epoch)
+    
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(
+        optimizer,
+        max_lr=learning_rate,
+        epochs=epochs,
+        steps_per_epoch=steps_per_epoch,
+        pct_start=0.1,  # 10% of training used for warmup
+    )
+
     trainer = AcousticTrainer(
         model=model,
         optimizer=optimizer,
+        scheduler=scheduler,
         device=device,
         ckpt_dir=ckpt_dir,
         rank=rank
