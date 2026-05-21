@@ -1,5 +1,6 @@
-"""HiFi-GAN training orchestrator."""
+"""HiFi-GAN training orchestrator (single-GPU and multi-GPU DDP)."""
 
+import contextlib
 import torch
 import torchaudio.transforms as T
 from pathlib import Path
@@ -11,6 +12,22 @@ from .losses import (
     generator_loss,
     mel_loss,
 )
+
+
+def unwrap_ddp(module):
+    """Return the underlying module, unwrapping DistributedDataParallel if present."""
+    return module.module if hasattr(module, "module") else module
+
+
+def no_sync_if_ddp(*modules):
+    """no_sync() context for any DDP-wrapped modules among `modules`; a no-op for
+    plain modules. Used to skip the redundant discriminator gradient all-reduce
+    during the generator backward — those grads are never applied by optim_g."""
+    stack = contextlib.ExitStack()
+    for m in modules:
+        if hasattr(m, "no_sync"):
+            stack.enter_context(m.no_sync())
+    return stack
 
 
 class HiFiGANTrainer:
@@ -34,6 +51,7 @@ class HiFiGANTrainer:
         pre_emphasis=0.97,
         ckpt_dir=None,
     ):
+        # generator/mpd/msd may already be DistributedDataParallel-wrapped.
         self.generator = generator.to(device)
         self.mpd = mpd.to(device)
         self.msd = msd.to(device)
@@ -114,19 +132,22 @@ class HiFiGANTrainer:
         min_len = min(mel_fake.size(-1), mel_real.size(-1))
         loss_mel_val = mel_loss(mel_real[..., :min_len], mel_fake[..., :min_len])
 
-        with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
-            y_df_r, y_df_g, fmap_f_r, fmap_f_g = self.mpd(audio_real, audio_fake)
-            y_ds_r, y_ds_g, fmap_s_r, fmap_s_g = self.msd(audio_real, audio_fake)
-            loss_fm = feature_matching_loss(fmap_f_r, fmap_f_g) + feature_matching_loss(
-                fmap_s_r, fmap_s_g
+        # Under DDP, skip the discriminator gradient all-reduce here: optim_g never
+        # applies those grads. The generator (not in no_sync) still syncs normally.
+        with no_sync_if_ddp(self.mpd, self.msd):
+            with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
+                y_df_r, y_df_g, fmap_f_r, fmap_f_g = self.mpd(audio_real, audio_fake)
+                y_ds_r, y_ds_g, fmap_s_r, fmap_s_g = self.msd(audio_real, audio_fake)
+                loss_fm = feature_matching_loss(
+                    fmap_f_r, fmap_f_g
+                ) + feature_matching_loss(fmap_s_r, fmap_s_g)
+                loss_adv = generator_loss(y_df_g) + generator_loss(y_ds_g)
+            loss_g = (
+                loss_adv.float()
+                + self.fm_loss_weight * loss_fm.float()
+                + self.mel_loss_weight * loss_mel_val
             )
-            loss_adv = generator_loss(y_df_g) + generator_loss(y_ds_g)
-        loss_g = (
-            loss_adv.float()
-            + self.fm_loss_weight * loss_fm.float()
-            + self.mel_loss_weight * loss_mel_val
-        )
-        self.scaler.scale(loss_g).backward()
+            self.scaler.scale(loss_g).backward()
         self.scaler.step(self.optim_g)
         self.scaler.update()
 
@@ -141,7 +162,8 @@ class HiFiGANTrainer:
 
     @torch.no_grad()
     def evaluate(self, val_loader, max_batches=50):
-        self.generator.eval()
+        gen = unwrap_ddp(self.generator)
+        gen.eval()
         total, n = 0.0, 0
         for i, (mel_real, audio_real) in enumerate(val_loader):
             if i >= max_batches:
@@ -149,7 +171,7 @@ class HiFiGANTrainer:
             mel_real = mel_real.to(self.device)
             audio_real = audio_real.to(self.device).unsqueeze(1)
             with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
-                audio_fake = self.generator(mel_real)
+                audio_fake = gen(mel_real)
             audio_fake = audio_fake[..., : audio_real.size(-1)]
             mel_fake = self._compute_mel(audio_fake)
             ml = min(mel_fake.size(-1), mel_real.size(-1))
@@ -160,20 +182,18 @@ class HiFiGANTrainer:
     def save_checkpoint(self, name, generator_only=False):
         if not self.ckpt_dir:
             return
+        gen = unwrap_ddp(self.generator).state_dict()
         if generator_only:
             # Archival / inference checkpoint — generator weights only (~55 MB).
-            torch.save(
-                {"step": self.step, "generator": self.generator.state_dict()},
-                self.ckpt_dir / name,
-            )
+            torch.save({"step": self.step, "generator": gen}, self.ckpt_dir / name)
             return
         # Full checkpoint — everything needed to resume training (~1 GB).
         torch.save(
             {
                 "step": self.step,
-                "generator": self.generator.state_dict(),
-                "mpd": self.mpd.state_dict(),
-                "msd": self.msd.state_dict(),
+                "generator": gen,
+                "mpd": unwrap_ddp(self.mpd).state_dict(),
+                "msd": unwrap_ddp(self.msd).state_dict(),
                 "optim_g": self.optim_g.state_dict(),
                 "optim_d": self.optim_d.state_dict(),
                 "sched_g": self.sched_g.state_dict(),
@@ -186,9 +206,9 @@ class HiFiGANTrainer:
     def load_checkpoint(self, path):
         ckpt = torch.load(path, map_location=self.device)
         self.step = ckpt["step"]
-        self.generator.load_state_dict(ckpt["generator"])
-        self.mpd.load_state_dict(ckpt["mpd"])
-        self.msd.load_state_dict(ckpt["msd"])
+        unwrap_ddp(self.generator).load_state_dict(ckpt["generator"])
+        unwrap_ddp(self.mpd).load_state_dict(ckpt["mpd"])
+        unwrap_ddp(self.msd).load_state_dict(ckpt["msd"])
         self.optim_g.load_state_dict(ckpt["optim_g"])
         self.optim_d.load_state_dict(ckpt["optim_d"])
         self.sched_g.load_state_dict(ckpt["sched_g"])
