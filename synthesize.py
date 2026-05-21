@@ -83,7 +83,13 @@ def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
     model.to(device)
     model.eval()
 
-    return model
+    stats_path = ckpt_path.parent / "stats.json"
+    stats = None
+    if stats_path.exists():
+        with open(stats_path, "r") as f:
+            stats = json.load(f)
+            
+    return model, stats
 
 
 def load_vocoder(ckpt_path: Path, device: torch.device):
@@ -159,7 +165,7 @@ def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
 
 
 @torch.no_grad()
-def synthesize(text: str, g2p, g_tok, p_tok, acoustic, vocab, vocoder, device: torch.device):
+def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device: torch.device):
     """Main synthesis pipeline execution."""
     print(f"\nProcessing text: \"{text}\"")
     
@@ -183,6 +189,10 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, vocab, vocoder, device: t
         target_energy=None
     )
     
+    # Denormalize Mel-Spectrogram so the vocoder gets raw dB inputs
+    if acoustic_stats is not None:
+        mel_pred = (mel_pred * acoustic_stats["mel_std"]) + acoustic_stats["mel_mean"]
+        
     print(f"  -> Generated Mel-Spectrogram shape: {mel_pred.shape}")
     print(f"  -> Predicted duration total frames: {mel_pred.size(1)}")
     
@@ -275,7 +285,7 @@ def main():
     
     # Load G2P and Acoustic model
     g2p, g_tok, p_tok = load_g2p(g2p_path, device)
-    acoustic = load_acoustic(acoustic_path, len(vocab), device)
+    acoustic, acoustic_stats = load_acoustic(acoustic_path, len(vocab), device)
 
     # Load Vocoder if checkpoint provided
     vocoder = None
@@ -295,7 +305,7 @@ def main():
     if args.text:
         # Single sentence mode
         text_input = args.text.strip()
-        audio, mel = synthesize(text_input, g2p, g_tok, p_tok, acoustic, vocab, vocoder, device)
+        audio, mel = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
         
         # Save mel plot and raw tensor data
         save_mel_plot(mel, out_dir / "mel_spectrogram.png")
@@ -324,7 +334,7 @@ def main():
                 break
                 
             try:
-                audio, mel = synthesize(text_input, g2p, g_tok, p_tok, acoustic, vocab, vocoder, device)
+                audio, mel = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
                 
                 # Save mel data and plot
                 save_mel_plot(mel, out_dir / f"mel_{index}.png")
