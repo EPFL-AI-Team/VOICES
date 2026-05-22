@@ -1,33 +1,20 @@
 import logging
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, HTTPException, status
 
 from ...config import settings
 from ...services.tts_service import SynthesisError, synthesize
-from ..schemas import TTSRequest
+from ..schemas import TTSRequest, TTSResponse
 
 logger = logging.getLogger(__name__)
-
 router = APIRouter()
 
 
-@router.post(
-    "/tts",
-    responses={
-        200: {
-            "content": {"audio/wav": {}},
-            "description": "WAV audio bytes.",
-        },
-        400: {"description": "Invalid input."},
-        500: {"description": "Synthesis failed."},
-    },
-)
-def tts(request: TTSRequest) -> Response:
+@router.post("/tts", response_model=TTSResponse)
+def tts(request: TTSRequest) -> TTSResponse:
     """
-    Synthesize speech from text. Returns raw WAV bytes (Content-Type: audio/wav).
-
-    The frontend should treat the response body as a Blob, build an object URL,
-    and autoplay it from within a user-gesture handler.
+    Synthesize speech from text. Returns the full visual payload:
+    phonemes via /api/g2p, mel + waveform peaks + base64 WAV here.
     """
     text = request.text.strip()
     if not text:
@@ -42,7 +29,7 @@ def tts(request: TTSRequest) -> Response:
         )
 
     try:
-        wav_bytes = synthesize(text)
+        result = synthesize(text)
     except SynthesisError as e:
         logger.exception("Synthesis failed")
         raise HTTPException(
@@ -50,4 +37,4 @@ def tts(request: TTSRequest) -> Response:
             detail=str(e),
         ) from e
 
-    return Response(content=wav_bytes, media_type="audio/wav")
+    return TTSResponse(**result)
