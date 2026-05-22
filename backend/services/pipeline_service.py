@@ -14,6 +14,7 @@ from typing import Optional
 import numpy as np
 import torch
 import torchaudio
+import soundfile as sf
 
 from ml.pipeline import PipelineConfig, PipelineError, TTSPipeline
 
@@ -56,14 +57,7 @@ def synthesize_response(text: str) -> dict:
 
     # Encode WAV in memory.
     buf = io.BytesIO()
-    torchaudio.save(
-        buf,
-        waveform.unsqueeze(0),
-        sample_rate=sample_rate,
-        format="wav",
-        encoding="PCM_S",
-        bits_per_sample=16,
-    )
+    sf.write(buf, waveform.numpy(), sample_rate, format="WAV", subtype="PCM_16")
     audio_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
     # Downsample mel if very long, then JSON-serialize.

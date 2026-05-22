@@ -168,9 +168,11 @@ def preprocess_generic_dataset(
 
         phonemes_ids = []
         for phone in result["phonemes_raw"]:
-            if phone not in vocab:
-                vocab[phone] = len(vocab)
-            phonemes_ids.append(vocab[phone])
+            phone_up = phone.upper()
+            phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
+            if phone_clean not in vocab:
+                vocab[phone_clean] = len(vocab)
+            phonemes_ids.append(vocab[phone_clean])
 
         torch.save({
             "dataset_source": result["dataset_name"],

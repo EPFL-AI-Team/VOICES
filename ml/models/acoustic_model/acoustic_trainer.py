@@ -28,7 +28,7 @@ class FastSpeechLoss(nn.Module):
         # Mel Spectrogram Loss (L1)
         mel_loss = self.l1_loss(mel_pred, mel_target)
         mel_loss = mel_loss.masked_fill(~mel_mask.unsqueeze(-1), 0.0)
-        mel_loss = mel_loss.sum() / mel_mask.sum()
+        mel_loss = mel_loss.sum() / (mel_mask.sum() * mel_pred.size(-1))
 
         # Duration Loss (MSE in log-domain)
         log_dur_target = torch.log(dur_target.float() + 1)
