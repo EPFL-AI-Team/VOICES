@@ -12,8 +12,8 @@ import logging
 from typing import Optional
 
 import numpy as np
+import soundfile as sf
 import torch
-import torchaudio
 
 from ml.pipeline import PipelineConfig, PipelineError, TTSPipeline
 
@@ -55,16 +55,10 @@ def synthesize_response(text: str) -> dict:
     sample_rate = out["sample_rate"]
     duration_s = float(waveform.shape[0] / sample_rate)
 
-    # Encode WAV in memory.
+    # Encode WAV in memory. soundfile writes to a BytesIO directly;
+    # torchaudio 2.10's TorchCodec encoder cannot target an in-memory buffer.
     buf = io.BytesIO()
-    torchaudio.save(
-        buf,
-        waveform.unsqueeze(0),
-        sample_rate=sample_rate,
-        format="wav",
-        encoding="PCM_S",
-        bits_per_sample=16,
-    )
+    sf.write(buf, waveform.numpy(), sample_rate, format="WAV", subtype="PCM_16")
     audio_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
 
     # Downsample mel if very long, then JSON-serialize.
