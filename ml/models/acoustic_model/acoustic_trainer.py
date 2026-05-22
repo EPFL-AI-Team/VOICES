@@ -1,0 +1,173 @@
+import torch
+import torch.nn as nn
+from typing import Tuple, Dict
+from pathlib import Path
+from tqdm import tqdm
+
+class FastSpeechLoss(nn.Module):
+    """Calculates the composite loss for the Acoustic Model."""
+    def __init__(self):
+        super().__init__()
+        self.l1_loss = nn.L1Loss(reduction='none')
+        self.mse_loss = nn.MSELoss(reduction='none')
+
+    def forward(
+        self, mel_pred, mel_target, 
+        dur_pred, dur_target, 
+        pitch_pred, pitch_target, 
+        energy_pred, energy_target, 
+        src_mask, mel_mask
+    ):
+        # Align mask shapes if they are 4D (B, 1, 1, T) -> 2D (B, T)
+        if src_mask.dim() == 4:
+            src_mask = src_mask.squeeze(1).squeeze(1)
+        if mel_mask.dim() == 4:
+            mel_mask = mel_mask.squeeze(1).squeeze(1)
+
+        # 1. Mel Spectrogram Loss (L1)
+        mel_loss = self.l1_loss(mel_pred, mel_target)
+        mel_loss = mel_loss.masked_fill(~mel_mask.unsqueeze(-1), 0.0)
+        mel_loss = mel_loss.sum() / mel_mask.sum()
+
+        # 2. Duration Loss (MSE in log-domain)
+        log_dur_target = torch.log(dur_target.float() + 1)
+        dur_loss = self.mse_loss(dur_pred, log_dur_target)
+        dur_loss = dur_loss.masked_fill(~src_mask, 0.0)
+        dur_loss = dur_loss.sum() / src_mask.sum()
+
+        # 3. Pitch Loss (MSE)
+        pitch_loss = self.mse_loss(pitch_pred, pitch_target)
+        pitch_loss = pitch_loss.masked_fill(~src_mask, 0.0)
+        pitch_loss = pitch_loss.sum() / src_mask.sum()
+
+        # 4. Energy Loss (MSE)
+        energy_loss = self.mse_loss(energy_pred, energy_target)
+        energy_loss = energy_loss.masked_fill(~src_mask, 0.0)
+        energy_loss = energy_loss.sum() / src_mask.sum()
+
+        total_loss = mel_loss + dur_loss + pitch_loss + energy_loss
+        return total_loss, mel_loss, dur_loss, pitch_loss, energy_loss
+
+
+class AcousticTrainer:
+    def __init__(
+        self, model: nn.Module, optimizer: torch.optim.Optimizer,
+        device: str, scheduler=None, ckpt_dir=None
+    ):
+        self.model = model.to(device)
+        self.optimizer = optimizer
+        self.scheduler = scheduler
+        self.device = device
+        self.scaler = torch.amp.GradScaler(self.device.type)
+        self.criterion = FastSpeechLoss().to(device)
+
+        self.ckpt_dir = Path(ckpt_dir) if ckpt_dir else None
+        if self.ckpt_dir:
+            self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+        self.best_val_loss = float("inf")
+
+    def _unpack_batch(self, batch: Dict) -> Tuple:
+        """Moves batch data to device."""
+        return (
+            batch["text_tokens"].to(self.device),
+            batch["src_mask"].to(self.device),
+            batch["mel_target"].to(self.device),
+            batch["mel_mask"].to(self.device),
+            batch["target_durations"].to(self.device),
+            batch["target_pitch"].to(self.device),
+            batch["target_energy"].to(self.device)
+        )
+
+    def train_step(self, batch: Dict, accumulation_steps: int) -> Dict[str, float]:
+        self.model.train()
+        
+        text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
+
+        with torch.amp.autocast(self.device.type):
+            mel_pred, dur_pred, pitch_pred, energy_pred = self.model(
+                text_tokens=text, src_mask=src_mask, mel_mask=mel_mask,
+                target_durations=dur_tgt, target_pitch=pitch_tgt, target_energy=energy_tgt
+            )
+
+            total_loss, mel_l, dur_l, pitch_l, energy_l = self.criterion(
+                mel_pred, mel_tgt, dur_pred, dur_tgt, pitch_pred, pitch_tgt,
+                energy_pred, energy_tgt, src_mask, mel_mask
+            )
+            
+            loss = total_loss / accumulation_steps
+
+        self.scaler.scale(loss).backward()
+
+        return {
+            "total": loss.item() * accumulation_steps,
+            "mel": mel_l.item(), "dur": dur_l.item(), 
+            "pitch": pitch_l.item(), "energy": energy_l.item()
+        }
+
+    @torch.no_grad()
+    def evaluate(self, val_loader) -> float:
+        self.model.eval()
+        total_loss = 0.0
+
+        for batch in val_loader:
+            text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
+
+            with torch.amp.autocast(self.device.type):
+                mel_pred, dur_pred, pitch_pred, energy_pred = self.model(
+                    text_tokens=text, src_mask=src_mask, mel_mask=mel_mask,
+                    target_durations=dur_tgt, target_pitch=pitch_tgt, target_energy=energy_tgt
+                )
+
+                loss, _, _, _, _ = self.criterion(
+                    mel_pred, mel_tgt, dur_pred, dur_tgt, pitch_pred, pitch_tgt,
+                    energy_pred, energy_tgt, src_mask, mel_mask
+                )
+            total_loss += loss.item()
+
+        return total_loss / len(val_loader)
+
+    def train(self, train_loader, val_loader, epochs: int, accumulation_steps: int = 1, start_epoch: int = 0):
+        print(f"Starting training on {self.device} for {epochs - start_epoch} epochs...")
+
+        for epoch in range(start_epoch, epochs):
+            running_loss = 0.0
+            self.optimizer.zero_grad()
+
+            progress_bar = tqdm(train_loader, desc=f"Epoch {epoch+1}/{epochs}", leave=False)
+
+            for i, batch in enumerate(progress_bar):
+                losses = self.train_step(batch, accumulation_steps)
+                running_loss += losses["total"]
+                
+                if (i + 1) % accumulation_steps == 0 or (i + 1) == len(train_loader):
+                    self.scaler.unscale_(self.optimizer)
+                    torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                    
+                    if self.scheduler:
+                        self.scheduler.step()
+                    self.optimizer.zero_grad(set_to_none=True)
+                    
+                progress_bar.set_postfix(loss=(running_loss / (i + 1)), mel=losses["mel"])
+
+            avg_train_loss = running_loss / len(train_loader)
+            val_loss = self.evaluate(val_loader)
+
+            print("-" * 50)
+            print(f"Epoch {epoch+1} | Train Loss: {avg_train_loss:.4f} | Val Loss: {val_loss:.4f}")
+
+            if self.ckpt_dir:
+                self._save_checkpoint("last.pt", epoch, val_loss)
+                if val_loss < self.best_val_loss:
+                    self.best_val_loss = val_loss
+                    self._save_checkpoint("best.pt", epoch, val_loss)
+                    print(f"  -> new best, saved to {self.ckpt_dir}/best.pt")
+
+    def _save_checkpoint(self, name: str, epoch: int, val_loss: float):
+        unwrapped_model = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+        torch.save({
+            "epoch": epoch, "val_loss": val_loss,
+            "model_state": unwrapped_model.state_dict(),
+            "optimizer_state": self.optimizer.state_dict(),
+        }, self.ckpt_dir / name)
