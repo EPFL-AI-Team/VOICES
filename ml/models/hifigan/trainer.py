@@ -46,7 +46,7 @@ class HiFiGANTrainer:
         n_fft=1024,
         hop_length=256,
         win_length=1024,
-        mel_loss_weight=45.0,
+        mel_loss_weight=10.0,  # dB-scale mels: reference 45 / 4.3 (see train_hifigan.py)
         fm_loss_weight=2.0,
         pre_emphasis=0.97,
         ckpt_dir=None,
