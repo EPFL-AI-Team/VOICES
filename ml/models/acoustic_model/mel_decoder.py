@@ -13,11 +13,11 @@ class MelDecoder(nn.Module):
 
     def __init__(
         self,
-        d_model: int = 256,
-        num_heads: int = 4,
-        num_layers: int = 4,
-        d_ff: int = 1024,
-        dropout: float = 0.1,
+        d_model: int = 384,
+        num_heads: int = 2,
+        num_layers: int = 6,
+        d_ff: int = 1536,
+        dropout: float = 0.2,
         num_mels: int = 80,
         max_seq_length: int = 4000,
     ):
