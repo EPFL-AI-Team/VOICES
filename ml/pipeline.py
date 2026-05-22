@@ -238,24 +238,66 @@ class _PhoneticG2PProxy:
         self.misses = 0
 
     def __call__(self, text):
-        if isinstance(text, str):
-            key = text.lower()
-            if key in self._cache:
-                self.hits += 1
-                return list(self._cache[key])
+        # NeMo versions vary: some call this per-word, some pass a whole sentence.
+        # Handle both. For a sentence, look up each word in the cache and join
+        # the results, preserving whitespace boundaries.
+        if not isinstance(text, str):
+            self.misses += 1
+            msg = (
+                f"OurG2P proxy received non-string input: {type(text).__name__}={text!r}. "
+                f"This NeMo version may pass a tokenized list instead of a string."
+            )
+            if self._strict:
+                logger.error(msg)
+                raise PipelineError(msg)
+            logger.warning("%s — falling back to NeMo G2P (NON-STRICT).", msg)
+            return self._fallback(text)
 
-        self.misses += 1
-        sample = list(self._cache.keys())[:8]
-        msg = (
-            f"OurG2P did not produce phonemes for token {text!r}. "
-            f"Cache has {len(self._cache)} entries (sample: {sample}). "
-            f"Likely cause: our normalizer and NeMo's tokenizer disagree on word boundaries."
-        )
-        if self._strict:
-            logger.error(msg)
-            raise PipelineError(msg)
-        logger.warning("%s — falling back to NeMo G2P (NON-STRICT).", msg)
-        return self._fallback(text)
+        # Single-word fast path: the whole string is a cached word.
+        key = text.lower()
+        if key in self._cache:
+            self.hits += 1
+            return list(self._cache[key])
+
+        # Sentence path: split on whitespace, look up each word, interleave
+        # word boundaries so NeMo's downstream tokenizer sees the same structure
+        # it would have built from the original text.
+        words = text.split()
+        if not words:
+            self.hits += 1
+            return []
+
+        out: list[str] = []
+        missing: list[str] = []
+        for i, word in enumerate(words):
+            if i > 0:
+                out.append(" ")  # word boundary; NeMo treats space as a token
+            wkey = word.lower()
+            # Strip trailing punctuation that NeMo's tokenizer might have left attached.
+            stripped = wkey.rstrip(".,!?;:")
+            punct_tail = wkey[len(stripped) :]
+            if stripped in self._cache:
+                out.extend(self._cache[stripped])
+                if punct_tail:
+                    out.extend(list(punct_tail))
+            else:
+                missing.append(word)
+
+        if missing:
+            self.misses += 1
+            sample = list(self._cache.keys())[:8]
+            msg = (
+                f"OurG2P cache miss on words {missing} from input {text!r}. "
+                f"Cache has {len(self._cache)} entries (sample: {sample})."
+            )
+            if self._strict:
+                logger.error(msg)
+                raise PipelineError(msg)
+            logger.warning("%s — falling back to NeMo G2P (NON-STRICT).", msg)
+            return self._fallback(text)
+
+        self.hits += 1
+        return out
 
 
 class NeMoAcoustic(AcousticStage):
