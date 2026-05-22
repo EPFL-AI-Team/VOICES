@@ -117,9 +117,11 @@ class OurG2P(G2PStage):
     output back into per-word phoneme groups — the downstream StressAligner
     needs them per word."""
 
-    # Must match training config (train_g2p.py)
+    # Must match the config best.pt was trained with. num_heads=8 — verified
+    # against predict_g2p.py and the G2P test scripts; train_g2p.py's current
+    # num_heads=4 is stale and degrades heteronyms (e.g. "I will read it").
     D_MODEL = 256
-    NUM_HEADS = 4
+    NUM_HEADS = 8
     NUM_LAYERS = 4
     D_FF = 1024
     MAX_SEQ_LENGTH = 512
