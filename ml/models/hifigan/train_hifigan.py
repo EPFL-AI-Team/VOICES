@@ -103,6 +103,11 @@ def main():
     save_archive_every = 20_000  # archival generator-only step_*.pt (~55 MB each)
     sched_every = 5000           # scheduler step cadence; reference uses per-epoch
     num_workers = 8
+    # Mel-recon loss weight. Our mels are dB-scale (AmplitudeToDB) ~= 4.3x the
+    # natural-log scale HiFi-GAN's reference lambda=45 was tuned for, so 45 here
+    # is effectively ~195: the generator over-optimizes mel and under-fights the
+    # discriminator, which then saturates (the stalled GAN of the 80k run).
+    mel_loss_weight = 10.0       # 45 / 4.3 -- matches reference's effective weight
 
     # Mel/audio config (MUST match audio_preprocessor.py)
     sample_rate, n_mels, n_fft, hop_length, win_length = 22050, 80, 1024, 256, 1024
@@ -199,6 +204,7 @@ def main():
         optim_g=optim_g, optim_d=optim_d, sched_g=sched_g, sched_d=sched_d,
         device=device, sample_rate=sample_rate, n_mels=n_mels, n_fft=n_fft,
         hop_length=hop_length, win_length=win_length,
+        mel_loss_weight=mel_loss_weight,
         ckpt_dir=Path(__file__).parent / "checkpoints",
     )
 
