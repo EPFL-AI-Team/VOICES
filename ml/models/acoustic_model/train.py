@@ -189,7 +189,7 @@ def main():
 
     model: nn.Module = AcousticModel(
         vocab_size=actual_vocab_size, 
-        d_model=256, 
+        d_model=384, 
         num_mels=80
     ).to(device)
 
@@ -236,7 +236,7 @@ def main():
         max_lr=learning_rate,
         epochs=epochs,
         steps_per_epoch=steps_per_epoch,
-        pct_start=0.1,  # 10% of training used for warmup
+        pct_start=0.05,  # 5% of training used for warmup
     )
 
     trainer = AcousticTrainer(

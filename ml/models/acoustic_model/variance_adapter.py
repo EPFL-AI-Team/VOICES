@@ -21,11 +21,14 @@ class VariancePredictor(nn.Module):
     def __init__(
         self,
         d_model: int,
-        filter_size: int = 256,
+        filter_size: Optional[int] = None,
         kernel_size: int = 3,
-        dropout: float = 0.1,
+        dropout: float = 0.2,
     ):
         super().__init__()
+
+        if filter_size is None:
+            filter_size = d_model
 
         padding = (kernel_size - 1) // 2
 
@@ -91,8 +94,14 @@ class VarianceAdapter(nn.Module):
         self.pitch_predictor = VariancePredictor(d_model)
         self.energy_predictor = VariancePredictor(d_model)
 
-        self.pitch_projection = nn.Linear(1, d_model)
-        self.energy_projection = nn.Linear(1, d_model)
+        self.pitch_projection = nn.Sequential(
+            nn.Conv1d(1, d_model, kernel_size=9, padding=4),
+            nn.Dropout(0.2)
+        )
+        self.energy_projection = nn.Sequential(
+            nn.Conv1d(1, d_model, kernel_size=9, padding=4),
+            nn.Dropout(0.2)
+        )
 
     def length_regulate(self, x: torch.Tensor, durations: torch.Tensor) -> torch.Tensor:
         """
@@ -160,9 +169,9 @@ class VarianceAdapter(nn.Module):
                 pad_mask_2d = pad_mask_2d.squeeze(1).squeeze(1)
             use_durations = use_durations.masked_fill(~pad_mask_2d, 0)
 
-        # Inject prosodic embeddings
-        pitch_embeddings = self.pitch_projection(use_pitch.unsqueeze(-1))
-        energy_embeddings = self.energy_projection(use_energy.unsqueeze(-1))
+        # Inject prosodic embeddings using 1D Conv (B, 1, T) -> (B, d_model, T) -> (B, T, d_model)
+        pitch_embeddings = self.pitch_projection(use_pitch.unsqueeze(1)).transpose(1, 2)
+        energy_embeddings = self.energy_projection(use_energy.unsqueeze(1)).transpose(1, 2)
         x = x + pitch_embeddings + energy_embeddings
 
         # Expand temporal dimension

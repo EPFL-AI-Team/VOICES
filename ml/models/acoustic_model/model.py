@@ -14,7 +14,7 @@ class AcousticModel(nn.Module):
     The complete non-autoregressive FastSpeech-style acoustic model.
     """
 
-    def __init__(self, vocab_size: int, d_model: int = 256, num_mels: int = 80):
+    def __init__(self, vocab_size: int, d_model: int = 384, num_mels: int = 80):
         super().__init__()
 
         self.encoder = TextEncoder(vocab_size=vocab_size, d_model=d_model)
