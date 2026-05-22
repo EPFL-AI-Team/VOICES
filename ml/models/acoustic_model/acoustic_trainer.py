@@ -13,10 +13,10 @@ class FastSpeechLoss(nn.Module):
         self.mse_loss = nn.MSELoss(reduction='none')
 
     def forward(
-        self, mel_pred, mel_target, 
-        dur_pred, dur_target, 
-        pitch_pred, pitch_target, 
-        energy_pred, energy_target, 
+        self, mel_pred, mel_postnet_pred, mel_target,
+        dur_pred, dur_target,
+        pitch_pred, pitch_target,
+        energy_pred, energy_target,
         src_mask, mel_mask
     ):
         # Align mask shapes if they are 4D (B, 1, 1, T) -> 2D (B, T)
@@ -25,10 +25,16 @@ class FastSpeechLoss(nn.Module):
         if mel_mask.dim() == 4:
             mel_mask = mel_mask.squeeze(1).squeeze(1)
 
-        # Mel Spectrogram Loss (L1)
-        mel_loss = self.l1_loss(mel_pred, mel_target)
-        mel_loss = mel_loss.masked_fill(~mel_mask.unsqueeze(-1), 0.0)
-        mel_loss = mel_loss.sum() / (mel_mask.sum() * mel_pred.size(-1))
+        # Mel Spectrogram Loss (L1) — both the coarse decoder mel and the
+        # post-net-refined mel are supervised against the target.
+        mel_valid = mel_mask.unsqueeze(-1)
+        mel_denom = mel_mask.sum() * mel_target.size(-1)
+
+        def _masked_mel_l1(pred):
+            l = self.l1_loss(pred, mel_target).masked_fill(~mel_valid, 0.0)
+            return l.sum() / mel_denom
+
+        mel_loss = _masked_mel_l1(mel_pred) + _masked_mel_l1(mel_postnet_pred)
 
         # Duration Loss (MSE in log-domain)
         log_dur_target = torch.log(dur_target.float() + 1)
@@ -92,13 +98,13 @@ class AcousticTrainer:
         text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
 
         with torch.amp.autocast(self.device.type):
-            mel_pred, dur_pred, pitch_pred, energy_pred = self.model(
+            mel_refined, mel_coarse, dur_pred, pitch_pred, energy_pred = self.model(
                 text_tokens=text, src_mask=src_mask, mel_mask=mel_mask,
                 target_durations=dur_tgt, target_pitch=pitch_tgt, target_energy=energy_tgt
             )
 
             total_loss, mel_l, dur_l, pitch_l, energy_l = self.criterion(
-                mel_pred, mel_tgt, dur_pred, dur_tgt, pitch_pred, pitch_tgt,
+                mel_coarse, mel_refined, mel_tgt, dur_pred, dur_tgt, pitch_pred, pitch_tgt,
                 energy_pred, energy_tgt, src_mask, mel_mask
             )
             
@@ -128,13 +134,13 @@ class AcousticTrainer:
             text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
 
             with torch.amp.autocast(self.device.type):
-                mel_pred, dur_pred, pitch_pred, energy_pred = self.model(
+                mel_refined, mel_coarse, dur_pred, pitch_pred, energy_pred = self.model(
                     text_tokens=text, src_mask=src_mask, mel_mask=mel_mask,
                     target_durations=dur_tgt, target_pitch=pitch_tgt, target_energy=energy_tgt
                 )
 
                 loss, _, _, _, _ = self.criterion(
-                    mel_pred, mel_tgt, dur_pred, dur_tgt, pitch_pred, pitch_tgt,
+                    mel_coarse, mel_refined, mel_tgt, dur_pred, dur_tgt, pitch_pred, pitch_tgt,
                     energy_pred, energy_tgt, src_mask, mel_mask
                 )
             total_loss += loss.item()
