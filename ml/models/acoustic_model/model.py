@@ -6,7 +6,7 @@ from typing import Optional
 
 from .text_encoder import TextEncoder
 from .variance_adapter import VarianceAdapter
-from .mel_decoder import MelDecoder
+from .mel_decoder import MelDecoder, PostNet
 
 
 class AcousticModel(nn.Module):
@@ -20,6 +20,7 @@ class AcousticModel(nn.Module):
         self.encoder = TextEncoder(vocab_size=vocab_size, d_model=d_model)
         self.variance_adapter = VarianceAdapter(d_model=d_model)
         self.decoder = MelDecoder(d_model=d_model, num_mels=num_mels)
+        self.postnet = PostNet(num_mels=num_mels)
 
     def forward(
         self,
@@ -56,7 +57,11 @@ class AcousticModel(nn.Module):
                 # Truncate regulated_text to match
                 regulated_text = regulated_text[:, :max_mel_len, :]
 
-        # 4. Decode
-        mel_predictions = self.decoder(regulated_text, mel_mask_4d)
+        # 4. Decode to a coarse mel, then refine it with the post-net residual.
+        mel_coarse = self.decoder(regulated_text, mel_mask_4d)
+        mel_refined = mel_coarse + self.postnet(mel_coarse)
 
-        return mel_predictions, p_durations, p_pitch, p_energy
+        # mel_refined is the final output and comes first, so existing callers
+        # (`mel, *_ = model(...)`) automatically pick up the refined mel.
+        # mel_coarse is returned so the trainer can supervise both.
+        return mel_refined, mel_coarse, p_durations, p_pitch, p_energy
