@@ -678,3 +678,7 @@ a { color: inherit; text-decoration: none; }
 
   .audio-meta { min-width: 48px; font-size: 11.5px; }
 }
+
+.char-count.over-limit {
+  color: #e74c3c; 
+}
