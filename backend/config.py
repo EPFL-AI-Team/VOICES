@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     # (but slower first request).
     EAGER_LOAD: bool = True
 
+    # Raise instead of falling back to NeMo's G2P if a word isn't in OurG2P's
+    # cache. Default on — set False only to debug normalizer mismatches.
+    STRICT_OUR_G2P: bool = True
+
     CORS_ORIGINS: list[str] = ["*"]
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")

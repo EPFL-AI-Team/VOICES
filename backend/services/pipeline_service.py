@@ -40,6 +40,7 @@ def get_pipeline() -> TTSPipeline:
             vocoder_checkpoint=settings.VOCODER_CHECKPOINT,
             device=settings.DEVICE,
             sample_rate=settings.SAMPLE_RATE,
+            strict_our_g2p=settings.STRICT_OUR_G2P,
         )
         _pipeline = TTSPipeline(cfg)
     return _pipeline

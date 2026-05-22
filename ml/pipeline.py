@@ -63,6 +63,7 @@ class WordUnit:
 class G2POutput:
     phonemes_flat: list[str]
     units: list[WordUnit]
+    normalized_text: str
 
 
 # ---------------------------------------------------------------------------
@@ -200,7 +201,14 @@ class OurG2P(G2PStage):
                 units.append(WordUnit(text=tok, is_word=False, phonemes=[tok]))
                 flat.append(tok)
 
-        return G2POutput(phonemes_flat=flat, units=units)
+        logger.info(
+            "OurG2P: %r -> normalized %r (%d words, %d phonemes)",
+            text[:80],
+            normalized[:80],
+            sum(1 for u in units if u.is_word),
+            len(flat),
+        )
+        return G2POutput(phonemes_flat=flat, units=units, normalized_text=normalized)
 
 
 # ---------------------------------------------------------------------------
@@ -210,30 +218,43 @@ class OurG2P(G2PStage):
 
 class _PhoneticG2PProxy:
     """
-    Drop-in replacement for NeMo's EnglishG2p callable.
-    NeMo invokes this per-word during tokenization; we return cached
-    stressed phonemes from our G2P. Cache miss falls back to NeMo's
-    original G2P so unexpected inputs don't crash the request.
+    Replacement for NeMo's EnglishG2p. Returns cached phonemes from OurG2P.
+    Strict mode (default) raises on cache miss — NeMo's G2P never runs.
     """
 
-    def __init__(self, fallback):
+    def __init__(self, fallback, strict: bool = True):
         self._cache: dict[str, list[str]] = {}
         self._fallback = fallback
-        self.fallback_hits = 0  # for diagnostics
+        self._strict = strict
+        self.hits = 0
+        self.misses = 0
 
     def set_word(self, word: str, phonemes: list[str]) -> None:
         self._cache[word.lower()] = phonemes
 
     def clear(self) -> None:
         self._cache.clear()
-        self.fallback_hits = 0
+        self.hits = 0
+        self.misses = 0
 
     def __call__(self, text):
         if isinstance(text, str):
             key = text.lower()
             if key in self._cache:
+                self.hits += 1
                 return list(self._cache[key])
-        self.fallback_hits += 1
+
+        self.misses += 1
+        sample = list(self._cache.keys())[:8]
+        msg = (
+            f"OurG2P did not produce phonemes for token {text!r}. "
+            f"Cache has {len(self._cache)} entries (sample: {sample}). "
+            f"Likely cause: our normalizer and NeMo's tokenizer disagree on word boundaries."
+        )
+        if self._strict:
+            logger.error(msg)
+            raise PipelineError(msg)
+        logger.warning("%s — falling back to NeMo G2P (NON-STRICT).", msg)
         return self._fallback(text)
 
 
@@ -245,6 +266,7 @@ class NeMoAcoustic(AcousticStage):
         our_g2p: OurG2P,
         stress_aligner: StressAligner,
         device: torch.device,
+        strict: bool = True,
     ):
         self.our_g2p = our_g2p
         self.aligner = stress_aligner
@@ -271,37 +293,42 @@ class NeMoAcoustic(AcousticStage):
                 "NeMo internals may have changed."
             )
         original_g2p = tokenizer.g2p
-        self.proxy = _PhoneticG2PProxy(fallback=original_g2p)
+        self.proxy = _PhoneticG2PProxy(fallback=original_g2p, strict=strict)
         tokenizer.g2p = self.proxy
-        logger.info("Injected our G2P into FastPitch tokenizer")
+        logger.info("Injected OurG2P into FastPitch tokenizer (strict=%s)", strict)
 
     @torch.no_grad()
     def run(self, text: str, g2p_output: G2POutput) -> torch.Tensor:
-        # Populate the proxy with per-word stressed phonemes from our G2P.
         self.proxy.clear()
         for unit in g2p_output.units:
             if unit.is_word and unit.phonemes:
                 stressed = self.aligner.align(unit.text, unit.phonemes)
                 self.proxy.set_word(unit.text, stressed)
 
+        logger.info(
+            "NeMoAcoustic: primed cache with %d words; feeding FastPitch our "
+            "normalized text with normalize=False",
+            len(self.proxy._cache),
+        )
+
         try:
-            tokens = self.model.parse(text, normalize=True)
+            # Use OUR normalized text and disable NeMo's normalizer so it
+            # can't produce tokens that OurG2P never saw.
+            tokens = self.model.parse(g2p_output.normalized_text, normalize=False)
+        except PipelineError:
+            raise
         except Exception as e:
-            # Safety net: if monkey-patch breaks at runtime, fall back to
-            # NeMo's default path so the demo doesn't die. Audio quality
-            # unchanged for the cached words, but no G2P involvement.
-            logger.exception("FastPitch.parse failed; check NeMo version")
+            logger.exception("FastPitch.parse failed")
             raise PipelineError(f"FastPitch.parse failed: {e}") from e
 
-        if self.proxy.fallback_hits:
-            logger.warning(
-                "%d words were not served by our G2P (cache miss); "
-                "NeMo's internal G2P was used for those.",
-                self.proxy.fallback_hits,
-            )
+        logger.info(
+            "FastPitch G2P proxy: %d hits, %d misses",
+            self.proxy.hits,
+            self.proxy.misses,
+        )
 
         mel = self.model.generate_spectrogram(tokens=tokens)
-        return mel  # (1, n_mels, T_frames)
+        return mel
 
 
 # ---------------------------------------------------------------------------
@@ -421,6 +448,7 @@ class PipelineConfig:
     vocoder_checkpoint: Optional[Path] = None
     device: str = "auto"
     sample_rate: int = 22050
+    strict_our_g2p: bool = True
 
 
 class TTSPipeline:
@@ -430,6 +458,32 @@ class TTSPipeline:
         self.config = config
         self.device = resolve_device(config.device)
         self.sample_rate = config.sample_rate
+
+        logger.info("=" * 60)
+        logger.info("TTS pipeline starting")
+        logger.info("  device:           %s", self.device)
+        logger.info("  sample_rate:      %d", self.sample_rate)
+        logger.info("  G2P:              OURS (%s)", config.g2p_checkpoint)
+        logger.info(
+            "  acoustic backend: %s%s",
+            config.acoustic_backend.upper(),
+            (
+                f" ({config.acoustic_checkpoint})"
+                if config.acoustic_backend == "ours"
+                else " (pretrained NVIDIA FastPitch; OurG2P injected)"
+            ),
+        )
+        logger.info(
+            "  vocoder backend:  %s%s",
+            config.vocoder_backend.upper(),
+            (
+                f" ({config.vocoder_checkpoint})"
+                if config.vocoder_backend == "ours"
+                else " (pretrained NVIDIA HiFi-GAN)"
+            ),
+        )
+        logger.info("  strict_our_g2p:   %s", config.strict_our_g2p)
+        logger.info("=" * 60)
 
         # 1. G2P
         self.g2p = OurG2P(config.g2p_checkpoint, self.device)
@@ -441,6 +495,7 @@ class TTSPipeline:
                 our_g2p=self.g2p,
                 stress_aligner=self.stress_aligner,
                 device=self.device,
+                strict=config.strict_our_g2p,
             )
         elif config.acoustic_backend == "ours":
             self.acoustic = OurAcoustic(
@@ -466,9 +521,17 @@ class TTSPipeline:
         Returns: dict with `phonemes` (list[str]), `mel` (Tensor n_mels x T),
         `audio` (Tensor T_audio,), `sample_rate` (int).
         """
+        logger.info("synthesize: text=%r (%d chars)", text[:80], len(text))
         g2p_out = self.g2p.run(text)
         mel = self.acoustic.run(text, g2p_out)
         audio = self.vocoder.run(mel)
+        logger.info(
+            "synthesize done: %d phonemes, mel shape=%s, audio=%d samples (%.2fs)",
+            len(g2p_out.phonemes_flat),
+            tuple(mel.shape),
+            audio.shape[0],
+            audio.shape[0] / self.sample_rate,
+        )
 
         return {
             "phonemes": g2p_out.phonemes_flat,
