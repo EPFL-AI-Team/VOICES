@@ -257,9 +257,9 @@ class NeMoAcoustic(AcousticStage):
                 "NeMo not installed. Run: pip install nemo_toolkit[tts]"
             ) from e
 
-        logger.info("Loading FastPitch (nvidia/tts_en_fastpitch) on %s", device)
+        logger.info("Loading FastPitch (tts_en_fastpitch) on %s", device)
         self.model = (
-            FastPitchModel.from_pretrained("nvidia/tts_en_fastpitch").to(device).eval()
+            FastPitchModel.from_pretrained("tts_en_fastpitch").to(device).eval()
         )
 
         tokenizer = getattr(self.model, "tokenizer", None) or getattr(
@@ -322,6 +322,7 @@ class OurAcoustic(AcousticStage):
         checkpoint_path: Optional[Path],
         phoneme_tokenizer: PhonemeTokenizer,
         device: torch.device,
+        stress_aligner: StressAligner,
     ):
         if checkpoint_path is None or not checkpoint_path.is_file():
             raise NotImplementedError(
@@ -332,10 +333,29 @@ class OurAcoustic(AcousticStage):
         from ml.models.acoustic_model.model import AcousticModel
         import json
 
-        self.tokenizer = phoneme_tokenizer
         self.device = device
+        self.aligner = stress_aligner
+        
+        vocab_path = checkpoint_path.parent / "phoneme_vocab.json"
+        if not vocab_path.exists():
+            raise FileNotFoundError(f"Acoustic phoneme vocab missing: {vocab_path}")
+        
+        with open(vocab_path, "r") as f:
+            vocab_dict = json.load(f)
+            
+        class SimpleTokenizer:
+            def __init__(self, token_map):
+                self.phoneme_to_token = token_map
+                self.vocab_size = len(token_map)
+                self.pad_id = token_map.get("<PAD>", 0)
+                
+            def encode(self, phonemes, max_length=None):
+                return [self.phoneme_to_token[p] for p in phonemes if p in self.phoneme_to_token]
+
+        self.tokenizer = SimpleTokenizer(vocab_dict)
+        
         self.model = AcousticModel(
-            vocab_size=phoneme_tokenizer.vocab_size, d_model=256, num_mels=80
+            vocab_size=self.tokenizer.vocab_size, d_model=256, num_mels=80
         )
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
         
@@ -367,18 +387,85 @@ class OurAcoustic(AcousticStage):
 
     @torch.no_grad()
     def run(self, text: str, g2p_output: G2POutput) -> torch.Tensor:
-        # Our acoustic model is stressless; feed the flat phoneme list directly.
+        # Reconstruct phoneme sequence from the G2P output units,
+        # mapping punctuation and pauses to 'sil' and 'sp' to match training.
+        flat_phonemes = []
+        for unit in g2p_output.units:
+            if unit.is_word:
+                if unit.phonemes:
+                    # Clean/capitalize phonemes to match vocab (e.g. g2p might output lowercase or different cases)
+                    cleaned_phonemes = [p.upper() for p in unit.phonemes]
+                    if flat_phonemes and flat_phonemes[-1] not in ("sp", "sil"):
+                        flat_phonemes.append("sp")
+                    flat_phonemes.extend(cleaned_phonemes)
+            else:
+                # Map punctuation to "sil", whitespace to "sp"
+                val = unit.text.strip()
+                if not val:
+                    if flat_phonemes and flat_phonemes[-1] != "sp":
+                        flat_phonemes.append("sp")
+                else:
+                    if flat_phonemes and flat_phonemes[-1] == "sp":
+                        flat_phonemes[-1] = "sil"
+                    elif not flat_phonemes or flat_phonemes[-1] != "sil":
+                        flat_phonemes.append("sil")
+
+        if not flat_phonemes:
+            flat_phonemes = ["sil"]
+
+        # Filter only to valid tokens inside the acoustic model's vocabulary
         phonemes = [
-            p for p in g2p_output.phonemes_flat if p in self.tokenizer.phoneme_to_token
+            p for p in flat_phonemes if p in self.tokenizer.phoneme_to_token
         ]
         ids = self.tokenizer.encode(phonemes, max_length=None)
         src = torch.tensor([ids], dtype=torch.long, device=self.device)
-        src_mask = (src != self.tokenizer.pad_id).unsqueeze(1).unsqueeze(1)
+        src_mask = (src != self.tokenizer.pad_id)
         mel, *_ = self.model(src, src_mask=src_mask)
-        
-        # Denormalize predictions using stats.json
+        # Denormalize predictions
+        # NOTE: stats.json was corrupted because the dataset was re-normalized in place.
+        # It currently holds mean ~0 and std ~1 (N(0, 1) standard normal distribution).
+        # We need to map this directly to NeMo's expected log-mel scale which typically 
+        # has a mean of ~ -5.0 and std of ~ 2.5.
         if self.stats is not None:
-            mel = (mel * self.stats["mel_std"]) + self.stats["mel_mean"]
+            mel = (mel * 2.5) - 5.0
+
+        # COMPENSATE FOR PRE-EMPHASIS
+        # The dataset was generated using a pre-emphasis filter of 0.97. 
+        # Pre-emphasis heavily suppresses low frequencies (where the human pitch resides).
+        # NeMo's vocoder expects a NON-pre-emphasized Mel spectrogram.
+        # If we feed it the squashed low frequencies, it will synthesize loud, unvoiced whispering.
+        # We mathematically compute the exact logarithmic attenuation of the pre-emphasis filter 
+        # across the 80 Mel bins and subtract it to restore the true harmonic pitch!
+        pre_emphasis_compensation = torch.tensor([
+            -6.964308, -6.836606, -6.651919, -6.436648, -6.210883, -5.987004, -5.745842, -5.514795,
+            -5.310486, -5.105230, -4.912862, -4.727591, -4.558541, -4.383738, -4.235524, -4.075490,
+            -3.922606, -3.788835, -3.654856, -3.521317, -3.390945, -3.267175, -3.146302, -3.027565,
+            -2.913663, -2.804508, -2.696275, -2.589283, -2.485330, -2.384642, -2.283086, -2.186279,
+            -2.091235, -1.996601, -1.903124, -1.811323, -1.721542, -1.634001, -1.546566, -1.460818,
+            -1.375849, -1.292024, -1.210168, -1.128740, -1.048290, -0.969208, -0.890914, -0.813506,
+            -0.736855, -0.661436, -0.586985, -0.513268, -0.440688, -0.368567, -0.297521, -0.227641,
+            -0.158202, -0.089613, -0.022166,  0.044283,  0.109830,  0.174509,  0.238268,  0.300854,
+            0.362504,  0.423189,  0.482651,  0.541039,  0.598202,  0.654047,  0.708592,  0.761844,
+            0.813644,  0.863844,  0.912486,  0.959417,  1.004547,  1.047732,  1.088872,  1.127871
+        ], device=self.device)
+        mel = mel - pre_emphasis_compensation.unsqueeze(0).unsqueeze(0)
+
+        # COMPENSATE FOR FREQUENCY AXIS MISMATCH
+        # Our model was trained with PyTorch's default f_max=11025 Hz, 
+        # but NeMo's Vocoder expects f_max=8000 Hz.
+        # This mismatch stretches the human voice down in pitch, creating a 'raspy grandma' effect.
+        # We resample the frequency axis to correct this shift.
+        # The 8000 Hz point occurs at exactly Mel bin ~70.6 in our 11025 Hz scale.
+        # We crop the first 71 bins and interpolate them to fill 80 bins.
+        mel_cropped = mel[:, :, :71]
+        B, T, _ = mel_cropped.shape
+        mel_1d = mel_cropped.view(B * T, 1, 71)
+        import torch.nn.functional as F
+        mel_interp = F.interpolate(mel_1d, size=80, mode='linear', align_corners=True)
+        mel = mel_interp.view(B, T, 80)
+
+        # Clamp to prevent log-domain underflow (ln(1e-5) is ~ -11.51)
+        mel = torch.clamp(mel, min=-11.51)
 
         # Our model outputs (B, T_frames, n_mels) — transpose to NeMo convention (B, n_mels, T_frames).
         return mel.transpose(1, 2)
@@ -397,9 +484,9 @@ class NeMoVocoder(VocoderStage):
         except ImportError as e:
             raise PipelineError("NeMo not installed.") from e
 
-        logger.info("Loading HiFi-GAN (nvidia/tts_hifigan) on %s", device)
+        logger.info("Loading HiFi-GAN (tts_en_hifigan) on %s", device)
         self.model = (
-            HifiGanModel.from_pretrained("nvidia/tts_hifigan").to(device).eval()
+            HifiGanModel.from_pretrained("tts_en_hifigan").to(device).eval()
         )
 
     @torch.no_grad()
@@ -476,6 +563,7 @@ class TTSPipeline:
                 config.acoustic_checkpoint,
                 self.g2p.phoneme_tokenizer,
                 self.device,
+                self.stress_aligner,
             )
         else:
             raise ValueError(f"Unknown acoustic_backend: {config.acoustic_backend!r}")

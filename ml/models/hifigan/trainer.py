@@ -60,10 +60,18 @@ class HiFiGANTrainer:
 
         self.step = 0
 
+    PRE_EMPHASIS = 0.97
+
     def _compute_mel(self, audio):
         if audio.dim() == 3:
             audio = audio.squeeze(1)
-        return self.amp_to_db(self.mel_transform(audio))
+        # Apply the same pre-emphasis used by AudioPreprocessor / VocoderDataset
+        # so mel-loss compares apples-to-apples (both sides pre-emphasized).
+        audio_preemph = torch.cat(
+            [audio[:, :1], audio[:, 1:] - self.PRE_EMPHASIS * audio[:, :-1]],
+            dim=1,
+        )
+        return self.amp_to_db(self.mel_transform(audio_preemph))
 
     def train_step(self, mel_real, audio_real):
         self.generator.train()

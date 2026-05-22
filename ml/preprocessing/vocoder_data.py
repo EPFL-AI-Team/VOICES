@@ -14,6 +14,9 @@ import torchaudio.transforms as T
 from torch.utils.data import Dataset
 
 
+PRE_EMPHASIS = 0.97
+
+
 class VocoderDataset(Dataset):
     def __init__(
         self,
@@ -55,7 +58,15 @@ class VocoderDataset(Dataset):
             else:
                 waveform = F.pad(waveform, (0, self.segment_size - waveform.size(1)))
 
-        mel = self.amplitude_to_db(self.mel_spectrogram(waveform)).squeeze(0)
+        # Apply the same pre-emphasis filter used by AudioPreprocessor.
+        # The acoustic model predicts mels in the pre-emphasized domain, so the
+        # vocoder must also learn to invert pre-emphasized mels → raw audio.
+        # Target audio stays raw (waveform) so the vocoder reconstructs natural sound.
+        waveform_preemph = torch.cat(
+            [waveform[:, :1], waveform[:, 1:] - PRE_EMPHASIS * waveform[:, :-1]],
+            dim=1,
+        )
+        mel = self.amplitude_to_db(self.mel_spectrogram(waveform_preemph)).squeeze(0)
         audio = waveform.squeeze(0)
         return mel, audio
 
