@@ -190,26 +190,35 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         target_energy=None
     )
     
-    # Denormalize Mel-Spectrogram so the vocoder gets raw dB inputs
+    # Denormalize BOTH Mel-Spectrograms so the vocoder gets raw dB inputs
     if acoustic_stats is not None:
         mel_pred = (mel_pred * acoustic_stats["mel_std"]) + acoustic_stats["mel_mean"]
+        mel_coarse_pred = (mel_coarse_pred * acoustic_stats["mel_std"]) + acoustic_stats["mel_mean"]
         
-    print(f"  -> Generated Mel-Spectrogram shape: {mel_pred.shape}")
+    print(f"  -> Generated Refined Mel shape: {mel_pred.shape}")
+    print(f"  -> Generated Coarse Mel shape: {mel_coarse_pred.shape}")
     print(f"  -> Predicted duration total frames: {mel_pred.size(1)}")
     
     # 4. Vocoder Waveform Reconstruction
+    audio_refined = None
+    audio_coarse = None
+    
     if vocoder is not None:
-        # Transpose mel from (1, T_mel, 80) to (1, 80, T_mel) to match HiFi-GAN expectations
-        mel_for_vocoder = mel_pred.transpose(1, 2)
-        audio = vocoder(mel_for_vocoder).squeeze(0).cpu()
+        # Transpose mels from (1, T_mel, 80) to (1, 80, T_mel)
+        mel_for_vocoder_ref = mel_pred.transpose(1, 2)
+        mel_for_vocoder_coarse = mel_coarse_pred.transpose(1, 2)
+        
+        audio_refined = vocoder(mel_for_vocoder_ref).squeeze(0).cpu()
+        audio_coarse = vocoder(mel_for_vocoder_coarse).squeeze(0).cpu()
             
         # Peak normalize audio for safe volume levels
-        peak = audio.abs().max()
-        if peak > 0:
-            audio = audio / peak
-        return audio, mel_pred.squeeze(0).cpu()
-    else:
-        return None, mel_pred.squeeze(0).cpu()
+        peak_ref = audio_refined.abs().max()
+        if peak_ref > 0: audio_refined = audio_refined / peak_ref
+        
+        peak_coarse = audio_coarse.abs().max()
+        if peak_coarse > 0: audio_coarse = audio_coarse / peak_coarse
+
+    return audio_refined, mel_pred.squeeze(0).cpu(), audio_coarse, mel_coarse_pred.squeeze(0).cpu()
 
 
 def save_mel_plot(mel: torch.Tensor, out_path: Path):
@@ -302,23 +311,31 @@ def main():
     if args.text:
         # Single sentence mode
         text_input = args.text.strip()
-        audio, mel = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
+        audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
         
-        # Save mel plot and raw tensor data
-        save_mel_plot(mel, out_dir / "mel_spectrogram.png")
-        torch.save(mel, out_dir / "mel_spectrogram.pt")
+        # Save mel plots and raw tensor data
+        save_mel_plot(mel_ref, out_dir / "mel_spectrogram_refined.png")
+        torch.save(mel_ref, out_dir / "mel_spectrogram_refined.pt")
+        
+        save_mel_plot(mel_coarse, out_dir / "mel_spectrogram_coarse.png")
+        torch.save(mel_coarse, out_dir / "mel_spectrogram_coarse.pt")
         
         # Save WAV audio
-        if audio is not None:
+        if audio_ref is not None and audio_coarse is not None:
             import wave
-            audio_np = np.clip(audio.numpy(), -1.0, 1.0)
-            audio_int16 = (audio_np * 32767.0).astype(np.int16)
-            with wave.open(str(out_dir / "synthesized_audio.wav"), "wb") as w:
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(22050)
-                w.writeframes(audio_int16.tobytes())
-            print(f"  -> Generated Audio saved successfully to: {out_dir / 'synthesized_audio.wav'}")
+            def save_wav(aud, path):
+                aud_np = np.clip(aud.numpy(), -1.0, 1.0)
+                aud_int16 = (aud_np * 32767.0).astype(np.int16)
+                with wave.open(str(path), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(22050)
+                    w.writeframes(aud_int16.tobytes())
+            
+            save_wav(audio_ref, out_dir / "synthesized_audio_refined.wav")
+            save_wav(audio_coarse, out_dir / "synthesized_audio_coarse.wav")
+            print(f"  -> Saved Refined Audio to: {out_dir / 'synthesized_audio_refined.wav'}")
+            print(f"  -> Saved Coarse Audio to: {out_dir / 'synthesized_audio_coarse.wav'}")
         print("\nSynthesis execution successful!")
         
     else:
@@ -337,23 +354,30 @@ def main():
                 break
                 
             try:
-                audio, mel = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
+                audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
                 
                 # Save mel data and plot
-                save_mel_plot(mel, out_dir / f"mel_{index}.png")
-                torch.save(mel, out_dir / f"mel_{index}.pt")
+                save_mel_plot(mel_ref, out_dir / f"mel_refined_{index}.png")
+                torch.save(mel_ref, out_dir / f"mel_refined_{index}.pt")
+                save_mel_plot(mel_coarse, out_dir / f"mel_coarse_{index}.png")
+                torch.save(mel_coarse, out_dir / f"mel_coarse_{index}.pt")
                 
                 # Save WAV audio
-                if audio is not None:
+                if audio_ref is not None and audio_coarse is not None:
                     import wave
-                    audio_np = np.clip(audio.numpy(), -1.0, 1.0)
-                    audio_int16 = (audio_np * 32767.0).astype(np.int16)
-                    with wave.open(str(out_dir / f"audio_{index}.wav"), "wb") as w:
-                        w.setnchannels(1)
-                        w.setsampwidth(2)
-                        w.setframerate(22050)
-                        w.writeframes(audio_int16.tobytes())
-                    print(f"  -> [Success] Audio saved: {out_dir / f'audio_{index}.wav'}")
+                    def save_wav(aud, path):
+                        aud_np = np.clip(aud.numpy(), -1.0, 1.0)
+                        aud_int16 = (aud_np * 32767.0).astype(np.int16)
+                        with wave.open(str(path), "wb") as w:
+                            w.setnchannels(1)
+                            w.setsampwidth(2)
+                            w.setframerate(22050)
+                            w.writeframes(aud_int16.tobytes())
+                    
+                    save_wav(audio_ref, out_dir / f"audio_refined_{index}.wav")
+                    save_wav(audio_coarse, out_dir / f"audio_coarse_{index}.wav")
+                    print(f"  -> [Success] Audio saved: {out_dir / f'audio_refined_{index}.wav'}")
+                    print(f"  -> [Success] Audio saved: {out_dir / f'audio_coarse_{index}.wav'}")
                 else:
                     print(f"  -> [Success] Mel-spectrogram & plot generated successfully.")
                     
