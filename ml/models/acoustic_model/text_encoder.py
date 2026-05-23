@@ -24,12 +24,12 @@ class TextEncoder(nn.Module):
     def __init__(
         self,
         vocab_size: int,
-        d_model: int = 256,
-        num_heads: int = 4,
-        num_layers: int = 4,
-        d_ff: int = 1024,
+        d_model: int = 384,
+        num_heads: int = 2,
+        num_layers: int = 6,
+        d_ff: int = 1536,
         max_seq_length: int = 1000,
-        dropout: float = 0.1,
+        dropout: float = 0.2,
     ):
         super().__init__()
         self.d_model = d_model
