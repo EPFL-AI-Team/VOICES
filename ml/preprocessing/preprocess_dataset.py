@@ -89,6 +89,9 @@ def _process_single_file(
         phone_energy = average_by_duration(features["energy"], durations)
 
         speaker_name = Path(wav_path_str).parent.name
+        
+        # Extract 1D waveform and truncate mathematically to perfectly align with mel frames
+        target_waveform = waveform.squeeze(0)[: mel_frames * 256]
 
         return {
             "phonemes_raw": phonemes_raw,
@@ -97,6 +100,7 @@ def _process_single_file(
             "pitch": phone_pitch,
             "energy": phone_energy,
             "speaker_name": speaker_name,
+            "target_waveform": target_waveform,
             "out_path": out_path_str,
             "dataset_name": dataset_name,
         }
@@ -154,40 +158,72 @@ def preprocess_generic_dataset(
 
     print(f"Preprocessing {len(work_items)} files using {num_workers} threads...")
 
-    results = []
-    with ThreadPoolExecutor(max_workers=num_workers) as executor:
-        futures = [executor.submit(_process_single_file, *item) for item in work_items]
-        for future in tqdm(as_completed(futures), total=len(futures), desc=f"Processing {dataset_name}"):
-            results.append(future.result())
-
+    results_processed_count = 0
     skipped_error = 0
-    for result in results:
-        if result is None:
-            skipped_error += 1
-            continue
+    
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        # Using a dictionary to hold futures allows us to delete them as they complete
+        futures = {executor.submit(_process_single_file, *item): item for item in work_items}
+        
+        for future in tqdm(as_completed(futures), total=len(futures), desc=f"Processing {dataset_name}"):
+            result = future.result()
+            if result is None:
+                skipped_error += 1
+                del futures[future]
+                continue
 
-        phonemes_ids = []
-        for phone in result["phonemes_raw"]:
-            phone_up = phone.upper()
-            phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
-            if phone_clean not in vocab:
-                vocab[phone_clean] = len(vocab)
-            phonemes_ids.append(vocab[phone_clean])
+            phonemes_ids = []
+            for phone in result["phonemes_raw"]:
+                phone_up = phone.upper()
+                phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
+                if phone_clean not in vocab:
+                    vocab[phone_clean] = len(vocab)
+                phonemes_ids.append(vocab[phone_clean])
 
-        torch.save({
-            "dataset_source": result["dataset_name"],
-            "speaker_id": result["speaker_name"],
-            "text_tokens": torch.tensor(phonemes_ids, dtype=torch.long),
-            "mel_target": result["mel"],
-            "target_durations": torch.tensor(result["durations"], dtype=torch.long),
-            "target_pitch": result["pitch"],
-            "target_energy": result["energy"],
-        }, result["out_path"])
+            torch.save({
+                "dataset_source": result["dataset_name"],
+                "speaker_id": result["speaker_name"],
+                "text_tokens": torch.tensor(phonemes_ids, dtype=torch.long),
+                "mel_target": result["mel"],
+                "target_durations": torch.tensor(result["durations"], dtype=torch.long),
+                "target_pitch": result["pitch"],
+                "target_energy": result["energy"],
+                "target_waveform": result["target_waveform"],
+            }, result["out_path"])
+            
+            # CRITICAL OOM FIX:
+            # The future object caches the returned value in memory even after .result() is called.
+            # Emptying the dictionary physically frees the large tensors.
+            result.clear()
+            del result
+            
+            # Remove the future from our tracking dict so it can be fully garbage collected
+            del futures[future]
+            
+            results_processed_count += 1
 
     total_skipped = skipped_missing + skipped_error
-    print(f"Done. Saved {len(results) - skipped_error} files, skipped {total_skipped} total.")
+    print(f"Done. Saved {results_processed_count} files, skipped {total_skipped} total.")
 
     with open(vocab_path, 'w', encoding='utf-8') as f:
         json.dump(vocab, f, indent=4)
 
     print(f"Vocabulary saved to {vocab_path} ({len(vocab)} tokens).")
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset_name", type=str, required=True)
+    parser.add_argument("--audio_dir", type=str, required=True)
+    parser.add_argument("--textgrid_dir", type=str, required=True)
+    parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument("--num_workers", type=int, default=8)
+    args = parser.parse_args()
+
+    preprocess_generic_dataset(
+        dataset_name=args.dataset_name,
+        audio_dir=args.audio_dir,
+        textgrid_dir=args.textgrid_dir,
+        output_dir=args.output_dir,
+        num_workers=args.num_workers
+    )

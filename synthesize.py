@@ -115,7 +115,9 @@ def load_vocoder(ckpt_path: Path, device: torch.device):
 
 @torch.no_grad()
 def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
-    """Runs G2P to convert text string to raw ARPAbet phoneme list."""
+    """Runs G2P to convert text string to raw ARPAbet phoneme list, preserving punctuation."""
+    import re
+    
     src_ids = g_tok.encode(text, max_length=None)
     src = torch.tensor([src_ids], dtype=torch.long, device=device)
     src_mask = (src != g_tok.pad_id).unsqueeze(1).unsqueeze(1)
@@ -132,8 +134,34 @@ def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
     if p_tok.eos_id in gen_list:
         gen_list = gen_list[: gen_list.index(p_tok.eos_id)]
 
-    phonemes = p_tok.decode(gen_list)
-    return phonemes
+    raw_phonemes = p_tok.decode(gen_list)
+    
+    # Align punctuation from the original text into the generated phonemes
+    text_tokens = re.findall(r"[\w']+|[.,!?;:-]", text)
+    
+    ph_words = []
+    current_ph = []
+    for p in raw_phonemes:
+        if p == " ":
+            if current_ph:
+                ph_words.append(current_ph)
+                current_ph = []
+        else:
+            current_ph.append(p)
+    if current_ph:
+        ph_words.append(current_ph)
+        
+    out_phonemes = []
+    ph_idx = 0
+    for t in text_tokens:
+        if t in (".", ",", "?", "!", ";", "-"):
+            out_phonemes.append(t)
+        else:
+            if ph_idx < len(ph_words):
+                out_phonemes.extend(ph_words[ph_idx])
+                ph_idx += 1
+                
+    return out_phonemes
 
 
 def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
@@ -145,6 +173,10 @@ def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
         # Clean G2P stress digits (e.g. AH0 -> AH, ER1 -> ER)
         phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
         
+        # Ignore literal spaces between words, as humans don't pause between every word
+        if phone_clean == " ":
+            continue
+            
         # Handle punctuation mapping to pause/silence tokens
         if phone_clean in (".", ",", "?", "!", ";", "-"):
             phone_clean = "sil"
@@ -166,7 +198,7 @@ def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
 
 
 @torch.no_grad()
-def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device: torch.device):
+def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device: torch.device, speed_control: float = 1.0, pitch_control: float = 1.0, energy_control: float = 1.0, temperature: float = 0.33):
     """Main synthesis pipeline execution."""
     print(f"\nProcessing text: \"{text}\"")
     
@@ -187,29 +219,45 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         mel_mask=None,
         target_durations=None,
         target_pitch=None,
-        target_energy=None
+        target_energy=None,
+        speed_control=speed_control,
+        pitch_control=pitch_control,
+        energy_control=energy_control,
+        mdn_temperature=temperature
     )
     
-    # Denormalize Mel-Spectrogram so the vocoder gets raw dB inputs
-    if acoustic_stats is not None:
-        mel_pred = (mel_pred * acoustic_stats["mel_std"]) + acoustic_stats["mel_mean"]
+    # Bridge the acoustic (standardized) -> vocoder (dB) mel domains:
+    # Denormalize using the global training statistics.
+    mel_mean = acoustic_stats["mel_mean"] if acoustic_stats else -20.7357
+    mel_std = acoustic_stats["mel_std"] if acoustic_stats else 16.490
+
+    mel_pred = mel_pred * mel_std + mel_mean
+    mel_coarse_pred = mel_coarse_pred * mel_std + mel_mean
         
-    print(f"  -> Generated Mel-Spectrogram shape: {mel_pred.shape}")
+    print(f"  -> Generated Refined Mel shape: {mel_pred.shape}")
+    print(f"  -> Generated Coarse Mel shape: {mel_coarse_pred.shape}")
     print(f"  -> Predicted duration total frames: {mel_pred.size(1)}")
     
     # 4. Vocoder Waveform Reconstruction
+    audio_refined = None
+    audio_coarse = None
+    
     if vocoder is not None:
-        # Transpose mel from (1, T_mel, 80) to (1, 80, T_mel) to match HiFi-GAN expectations
-        mel_for_vocoder = mel_pred.transpose(1, 2)
-        audio = vocoder(mel_for_vocoder).squeeze(0).cpu()
+        # Transpose mels from (1, T_mel, 80) to (1, 80, T_mel)
+        mel_for_vocoder_ref = mel_pred.transpose(1, 2)
+        mel_for_vocoder_coarse = mel_coarse_pred.transpose(1, 2)
+        
+        audio_refined = vocoder(mel_for_vocoder_ref).squeeze(0).cpu()
+        audio_coarse = vocoder(mel_for_vocoder_coarse).squeeze(0).cpu()
             
         # Peak normalize audio for safe volume levels
-        peak = audio.abs().max()
-        if peak > 0:
-            audio = audio / peak
-        return audio, mel_pred.squeeze(0).cpu()
-    else:
-        return None, mel_pred.squeeze(0).cpu()
+        peak_ref = audio_refined.abs().max()
+        if peak_ref > 0: audio_refined = audio_refined / peak_ref
+        
+        peak_coarse = audio_coarse.abs().max()
+        if peak_coarse > 0: audio_coarse = audio_coarse / peak_coarse
+
+    return audio_refined, mel_pred.squeeze(0).cpu(), audio_coarse, mel_coarse_pred.squeeze(0).cpu()
 
 
 def save_mel_plot(mel: torch.Tensor, out_path: Path):
@@ -250,6 +298,10 @@ def main():
     p.add_argument("--device", type=str, 
                    default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu",
                    help="Computation device")
+    p.add_argument("--speed", type=float, default=1.0, help="Speed control multiplier (e.g. 0.8 is slower)")
+    p.add_argument("--pitch", type=float, default=1.0, help="Pitch control multiplier")
+    p.add_argument("--energy", type=float, default=1.0, help="Energy control multiplier")
+    p.add_argument("--temperature", type=float, default=0.33, help="MDN Sampling temperature (lower = more stable/average pacing)")
     args = p.parse_args()
 
     device = torch.device(args.device)
@@ -302,23 +354,34 @@ def main():
     if args.text:
         # Single sentence mode
         text_input = args.text.strip()
-        audio, mel = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
+        audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(
+            text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device,
+            speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy, temperature=args.temperature
+        )
         
-        # Save mel plot and raw tensor data
-        save_mel_plot(mel, out_dir / "mel_spectrogram.png")
-        torch.save(mel, out_dir / "mel_spectrogram.pt")
+        # Save mel plots and raw tensor data
+        save_mel_plot(mel_ref, out_dir / "mel_spectrogram_refined.png")
+        torch.save(mel_ref, out_dir / "mel_spectrogram_refined.pt")
+        
+        save_mel_plot(mel_coarse, out_dir / "mel_spectrogram_coarse.png")
+        torch.save(mel_coarse, out_dir / "mel_spectrogram_coarse.pt")
         
         # Save WAV audio
-        if audio is not None:
+        if audio_ref is not None and audio_coarse is not None:
             import wave
-            audio_np = np.clip(audio.numpy(), -1.0, 1.0)
-            audio_int16 = (audio_np * 32767.0).astype(np.int16)
-            with wave.open(str(out_dir / "synthesized_audio.wav"), "wb") as w:
-                w.setnchannels(1)
-                w.setsampwidth(2)
-                w.setframerate(22050)
-                w.writeframes(audio_int16.tobytes())
-            print(f"  -> Generated Audio saved successfully to: {out_dir / 'synthesized_audio.wav'}")
+            def save_wav(aud, path):
+                aud_np = np.clip(aud.numpy(), -1.0, 1.0)
+                aud_int16 = (aud_np * 32767.0).astype(np.int16)
+                with wave.open(str(path), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(22050)
+                    w.writeframes(aud_int16.tobytes())
+            
+            save_wav(audio_ref, out_dir / "synthesized_audio_refined.wav")
+            save_wav(audio_coarse, out_dir / "synthesized_audio_coarse.wav")
+            print(f"  -> Saved Refined Audio to: {out_dir / 'synthesized_audio_refined.wav'}")
+            print(f"  -> Saved Coarse Audio to: {out_dir / 'synthesized_audio_coarse.wav'}")
         print("\nSynthesis execution successful!")
         
     else:
@@ -337,23 +400,33 @@ def main():
                 break
                 
             try:
-                audio, mel = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
+                audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(
+                    text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device,
+                    speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy, temperature=args.temperature
+                )
                 
                 # Save mel data and plot
-                save_mel_plot(mel, out_dir / f"mel_{index}.png")
-                torch.save(mel, out_dir / f"mel_{index}.pt")
+                save_mel_plot(mel_ref, out_dir / f"mel_refined_{index}.png")
+                torch.save(mel_ref, out_dir / f"mel_refined_{index}.pt")
+                save_mel_plot(mel_coarse, out_dir / f"mel_coarse_{index}.png")
+                torch.save(mel_coarse, out_dir / f"mel_coarse_{index}.pt")
                 
                 # Save WAV audio
-                if audio is not None:
+                if audio_ref is not None and audio_coarse is not None:
                     import wave
-                    audio_np = np.clip(audio.numpy(), -1.0, 1.0)
-                    audio_int16 = (audio_np * 32767.0).astype(np.int16)
-                    with wave.open(str(out_dir / f"audio_{index}.wav"), "wb") as w:
-                        w.setnchannels(1)
-                        w.setsampwidth(2)
-                        w.setframerate(22050)
-                        w.writeframes(audio_int16.tobytes())
-                    print(f"  -> [Success] Audio saved: {out_dir / f'audio_{index}.wav'}")
+                    def save_wav(aud, path):
+                        aud_np = np.clip(aud.numpy(), -1.0, 1.0)
+                        aud_int16 = (aud_np * 32767.0).astype(np.int16)
+                        with wave.open(str(path), "wb") as w:
+                            w.setnchannels(1)
+                            w.setsampwidth(2)
+                            w.setframerate(22050)
+                            w.writeframes(aud_int16.tobytes())
+                    
+                    save_wav(audio_ref, out_dir / f"audio_refined_{index}.wav")
+                    save_wav(audio_coarse, out_dir / f"audio_coarse_{index}.wav")
+                    print(f"  -> [Success] Audio saved: {out_dir / f'audio_refined_{index}.wav'}")
+                    print(f"  -> [Success] Audio saved: {out_dir / f'audio_coarse_{index}.wav'}")
                 else:
                     print(f"  -> [Success] Mel-spectrogram & plot generated successfully.")
                     

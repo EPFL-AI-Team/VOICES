@@ -15,7 +15,9 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from ml.models.acoustic_model.model import AcousticModel
+from ml.models.acoustic_model.mel_discriminator import MultiScaleMelDiscriminator
 from ml.models.acoustic_model.acoustic_trainer import AcousticTrainer
+from ml.models.hifigan.generator import Generator as HiFiGANGenerator
 from ml.preprocessing.acoustic_data import PrecomputedAcousticDataset, acoustic_collate_fn, DistributedBucketBatchSampler
 
 def main():
@@ -193,20 +195,55 @@ def main():
         num_mels=80
     ).to(device)
 
+    discriminator: nn.Module = MultiScaleMelDiscriminator().to(device)
+
     if compile_model:
         if hasattr(torch, "compile"):
             if is_main_process:
                 print("Compiling model via torch.compile() for fused operations...")
             model = torch.compile(model)  # type: ignore
+            # We explicitly DO NOT compile the discriminator because torch.compile
+            # currently has a bug with weight_norm backward passes (missing meta kernel).
         elif is_main_process:
             print("Warning: torch.compile() is not supported on this version of PyTorch.")
 
     if ddp:
         model = DDP(model, device_ids=[local_rank], output_device=local_rank)
+        discriminator = DDP(discriminator, device_ids=[local_rank], output_device=local_rank)
     elif torch.cuda.device_count() > 1:
         if is_main_process:
             print(f"Utilizing {torch.cuda.device_count()} GPUs via DataParallel.")
         model = nn.DataParallel(model)
+        discriminator = nn.DataParallel(discriminator)
+
+    # ---------------------------------------------------------
+    # Differentiable Vocoder Pass-Through Initialization
+    # ---------------------------------------------------------
+    vocoder_ckpt_path = data_root.parent / "ml" / "models" / "hifigan" / "checkpoints" / "best.pt"
+    vocoder = None
+    if vocoder_ckpt_path.exists():
+        if is_main_process:
+            print(f"Loading frozen Vocoder from {vocoder_ckpt_path} for Differentiable Pass-Through...")
+        vocoder = HiFiGANGenerator(n_mels=80)
+        v_ckpt = torch.load(vocoder_ckpt_path, map_location=device, weights_only=True)
+        if "generator" in v_ckpt:
+            vocoder.load_state_dict(v_ckpt["generator"])
+        else:
+            vocoder.load_state_dict(v_ckpt)
+        
+        vocoder.remove_weight_norm()
+        vocoder.to(device)
+        vocoder.eval()
+        for p in vocoder.parameters():
+            p.requires_grad = False
+            
+        if ddp:
+            vocoder = DDP(vocoder, device_ids=[local_rank], output_device=local_rank)
+        elif torch.cuda.device_count() > 1:
+            vocoder = nn.DataParallel(vocoder)
+    else:
+        if is_main_process:
+            print(f"WARNING: Vocoder checkpoint not found at {vocoder_ckpt_path}. Differentiable Pass-Through disabled.")
 
     # Optimizer with fused CUDA kernel optimization
     fused_opt = False
@@ -219,10 +256,13 @@ def main():
         print(f"Initializing AdamW optimizer (lr: {learning_rate}, fused={fused_opt})")
 
     optimizer: torch.optim.Optimizer
+    d_optimizer: torch.optim.Optimizer
     if fused_opt:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-6, fused=True)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-4, fused=True)
+        d_optimizer = torch.optim.AdamW(discriminator.parameters(), lr=1e-4, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-4, fused=True)
     else:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-6)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-4)
+        d_optimizer = torch.optim.AdamW(discriminator.parameters(), lr=1e-4, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-4)
 
     ckpt_dir = Path(__file__).parent / "checkpoints_acoustic"
 
@@ -239,13 +279,21 @@ def main():
         pct_start=0.05,  # 5% of training used for warmup
     )
 
+    disable_gan = False
+    if is_main_process and disable_gan:
+        print("\nWARNING: GAN loss and discriminator training are TEMPORARILY DISABLED (VOICES_DISABLE_GAN=1).\n")
+
     trainer = AcousticTrainer(
         model=model,
         optimizer=optimizer,
         scheduler=scheduler,
         device=device,
         ckpt_dir=ckpt_dir,
-        rank=rank
+        rank=rank,
+        discriminator=discriminator,
+        d_optimizer=d_optimizer,
+        vocoder=vocoder,
+        disable_gan=disable_gan
     )
 
     start_epoch = 0
@@ -259,6 +307,14 @@ def main():
         optimizer.load_state_dict(ckpt["optimizer_state"])
         trainer.best_val_loss = ckpt["val_loss"]
         start_epoch = ckpt["epoch"] + 1
+
+        # Load Discriminator if it exists in the checkpoint
+        if "discriminator_state" in ckpt and "d_optimizer_state" in ckpt:
+            base_d = discriminator.module if hasattr(discriminator, "module") else discriminator
+            base_d.load_state_dict(ckpt["discriminator_state"])
+            d_optimizer.load_state_dict(ckpt["d_optimizer_state"])
+        elif is_main_process:
+            print("Warning: No discriminator state found in checkpoint. Starting GAN training from scratch.")
 
     # Training loop
     try:
