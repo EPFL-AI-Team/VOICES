@@ -28,7 +28,7 @@ def main():
 
     physical_batch_size = 32
     accumulation_steps = 2
-    epochs = 1000
+    epochs = 300
     learning_rate = 1e-3
     num_workers = 16
     compile_model = True 
@@ -220,9 +220,9 @@ def main():
 
     optimizer: torch.optim.Optimizer
     if fused_opt:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9, fused=True)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-6, fused=True)
     else:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-6)
 
     ckpt_dir = Path(__file__).parent / "checkpoints_acoustic"
 
