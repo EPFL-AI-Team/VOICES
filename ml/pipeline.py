@@ -355,7 +355,7 @@ class OurAcoustic(AcousticStage):
         self.tokenizer = SimpleTokenizer(vocab_dict)
         
         self.model = AcousticModel(
-            vocab_size=self.tokenizer.vocab_size, d_model=256, num_mels=80
+            vocab_size=self.tokenizer.vocab_size, d_model=384, num_mels=80
         )
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
         

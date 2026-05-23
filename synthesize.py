@@ -63,7 +63,7 @@ def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
     """Loads the Acoustic Model (FastSpeech2-like)."""
     model = AcousticModel(
         vocab_size=vocab_size,
-        d_model=256,
+        d_model=384,
         num_mels=80
     )
 
@@ -110,6 +110,7 @@ def load_vocoder(ckpt_path: Path, device: torch.device):
     vocoder.eval()
 
     return vocoder
+
 
 
 @torch.no_grad()
@@ -180,7 +181,7 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
     # 3. Acoustic Model Forward Pass
     # In inference, we do not pass target_durations, target_pitch, or target_energy
     # Let FastSpeech2's variance adapter predict them!
-    mel_pred, dur_pred, pitch_pred, energy_pred = acoustic(
+    mel_pred, mel_coarse_pred, dur_pred, pitch_pred, energy_pred = acoustic(
         text_tokens=text_tokens,
         src_mask=src_mask,
         mel_mask=None,
@@ -200,8 +201,8 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
     if vocoder is not None:
         # Transpose mel from (1, T_mel, 80) to (1, 80, T_mel) to match HiFi-GAN expectations
         mel_for_vocoder = mel_pred.transpose(1, 2)
-        
         audio = vocoder(mel_for_vocoder).squeeze(0).cpu()
+            
         # Peak normalize audio for safe volume levels
         peak = audio.abs().max()
         if peak > 0:
@@ -243,8 +244,7 @@ def main():
                    default="ml/models/acoustic_model/checkpoints_acoustic/phoneme_vocab.json",
                    help="Path to phoneme_vocab.json")
     
-    p.add_argument("--vocoder_ckpt", type=str, 
-                   help="Path to HiFi-GAN checkpoint (highly recommended for audio output)")
+
     p.add_argument("--out_dir", type=str, default="synthesized_output",
                    help="Directory to save generated outputs")
     p.add_argument("--device", type=str, 
@@ -287,16 +287,13 @@ def main():
     g2p, g_tok, p_tok = load_g2p(g2p_path, device)
     acoustic, acoustic_stats = load_acoustic(acoustic_path, len(vocab), device)
 
-    # Load Vocoder if checkpoint provided
+    # Load custom Vocoder from hardcoded path
+    vocoder_path = Path("ml/models/hifigan/checkpoints/best.pt")
     vocoder = None
-    if args.vocoder_ckpt:
-        vocoder_path = Path(args.vocoder_ckpt)
-        if vocoder_path.exists():
-            vocoder = load_vocoder(vocoder_path, device)
-        else:
-            print(f"[Warning]: Vocoder checkpoint not found at: {vocoder_path}. Skipping audio generation.")
+    if vocoder_path.exists():
+        vocoder = load_vocoder(vocoder_path, device)
     else:
-        print("[Notice]: No vocoder checkpoint provided. Only saving Mel-Spectrogram data and visual plots.")
+        print(f"[Warning]: Vocoder checkpoint not found at: {vocoder_path}. Skipping audio generation.")
 
     print("\nInitialization Complete. Engine ready on device:", device)
     print("=" * 65 + "\n")
@@ -313,8 +310,14 @@ def main():
         
         # Save WAV audio
         if audio is not None:
-            import torchaudio
-            torchaudio.save(out_dir / "synthesized_audio.wav", audio.unsqueeze(0), 22050)
+            import wave
+            audio_np = np.clip(audio.numpy(), -1.0, 1.0)
+            audio_int16 = (audio_np * 32767.0).astype(np.int16)
+            with wave.open(str(out_dir / "synthesized_audio.wav"), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(22050)
+                w.writeframes(audio_int16.tobytes())
             print(f"  -> Generated Audio saved successfully to: {out_dir / 'synthesized_audio.wav'}")
         print("\nSynthesis execution successful!")
         
@@ -342,8 +345,14 @@ def main():
                 
                 # Save WAV audio
                 if audio is not None:
-                    import torchaudio
-                    torchaudio.save(out_dir / f"audio_{index}.wav", audio.unsqueeze(0), 22050)
+                    import wave
+                    audio_np = np.clip(audio.numpy(), -1.0, 1.0)
+                    audio_int16 = (audio_np * 32767.0).astype(np.int16)
+                    with wave.open(str(out_dir / f"audio_{index}.wav"), "wb") as w:
+                        w.setnchannels(1)
+                        w.setsampwidth(2)
+                        w.setframerate(22050)
+                        w.writeframes(audio_int16.tobytes())
                     print(f"  -> [Success] Audio saved: {out_dir / f'audio_{index}.wav'}")
                 else:
                     print(f"  -> [Success] Mel-spectrogram & plot generated successfully.")
