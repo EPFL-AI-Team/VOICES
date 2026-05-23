@@ -4,6 +4,7 @@ from typing import Tuple, Dict, cast
 from pathlib import Path
 from tqdm import tqdm
 from torch.nn.parallel import DistributedDataParallel
+import torchmetrics
 
 class FastSpeechLoss(nn.Module):
     """Calculates the composite loss for the Acoustic Model."""
@@ -11,6 +12,7 @@ class FastSpeechLoss(nn.Module):
         super().__init__()
         self.l1_loss = nn.L1Loss(reduction='none')
         self.mse_loss = nn.MSELoss(reduction='none')
+        self.ssim = torchmetrics.image.StructuralSimilarityIndexMeasure(data_range=None)
 
     def forward(
         self, mel_pred, mel_postnet_pred, mel_target,
@@ -34,7 +36,20 @@ class FastSpeechLoss(nn.Module):
             l = self.l1_loss(pred, mel_target).masked_fill(~mel_valid, 0.0)
             return l.sum() / mel_denom
 
-        mel_loss = _masked_mel_l1(mel_pred) + _masked_mel_l1(mel_postnet_pred)
+        mel_l1_loss = _masked_mel_l1(mel_pred) + _masked_mel_l1(mel_postnet_pred)
+
+        # SSIM Loss: Treats mel-spectrogram as a 2D image to heavily penalize blurriness
+        # Inputs shape is (Batch, Time, Mels). Convert to (Batch, 1, Mels, Time) for SSIM
+        mel_target_4d = mel_target.transpose(1, 2).unsqueeze(1)
+        mel_postnet_4d = mel_postnet_pred.transpose(1, 2).unsqueeze(1)
+        
+        # We compute SSIM only on the refined post-net prediction
+        # ssim() returns a value between -1 and 1, where 1 is perfect structural match
+        ssim_val = self.ssim(mel_postnet_4d, mel_target_4d)
+        ssim_loss = 1.0 - ssim_val
+
+        # Combine L1 and SSIM (Weighted 0.5 to balance the gradients)
+        mel_loss = mel_l1_loss + (0.5 * ssim_loss)
 
         # Duration Loss (MSE in log-domain)
         log_dur_target = torch.log(dur_target.float() + 1)
