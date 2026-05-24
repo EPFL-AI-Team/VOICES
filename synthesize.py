@@ -247,7 +247,7 @@ def main():
                    default="ml/models/G2Ptransformer/checkpoints/best.pt",
                    help="Path to G2P model checkpoint")
     p.add_argument("--acoustic_ckpt", type=str, 
-                   default="ml/models/acoustic_model/checkpoints_acoustic/best.pt",
+                   default="ml/models/acoustic_model/checkpoints_acoustic/new_best.pt",
                    help="Path to Acoustic model checkpoint")
     p.add_argument("--vocab_path", type=str, 
                    default="ml/models/acoustic_model/checkpoints_acoustic/phoneme_vocab.json",
