@@ -190,10 +190,16 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         target_energy=None
     )
     
-    # Denormalize BOTH Mel-Spectrograms so the vocoder gets raw dB inputs
-    if acoustic_stats is not None:
-        mel_pred = (mel_pred * acoustic_stats["mel_std"]) + acoustic_stats["mel_mean"]
-        mel_coarse_pred = (mel_coarse_pred * acoustic_stats["mel_std"]) + acoustic_stats["mel_mean"]
+    # Bridge the acoustic (standardized) -> vocoder (dB) mel domains:
+    # instance-normalize, then rescale to the vocoder's training stats.
+    VOCODER_MEL_DB_MEAN = -19.597
+    VOCODER_MEL_DB_STD = 16.759
+
+    mel_pred = (mel_pred - mel_pred.mean()) / (mel_pred.std() + 1e-8)
+    mel_pred = mel_pred * VOCODER_MEL_DB_STD + VOCODER_MEL_DB_MEAN
+    
+    mel_coarse_pred = (mel_coarse_pred - mel_coarse_pred.mean()) / (mel_coarse_pred.std() + 1e-8)
+    mel_coarse_pred = mel_coarse_pred * VOCODER_MEL_DB_STD + VOCODER_MEL_DB_MEAN
         
     print(f"  -> Generated Refined Mel shape: {mel_pred.shape}")
     print(f"  -> Generated Coarse Mel shape: {mel_coarse_pred.shape}")
