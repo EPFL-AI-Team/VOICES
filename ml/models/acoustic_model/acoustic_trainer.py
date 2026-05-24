@@ -4,7 +4,7 @@ from typing import Tuple, Dict, cast
 from pathlib import Path
 from tqdm import tqdm
 from torch.nn.parallel import DistributedDataParallel
-import torchmetrics
+from torchmetrics.functional.image import structural_similarity_index_measure
 
 class FastSpeechLoss(nn.Module):
     """Calculates the composite loss for the Acoustic Model."""
@@ -12,7 +12,7 @@ class FastSpeechLoss(nn.Module):
         super().__init__()
         self.l1_loss = nn.L1Loss(reduction='none')
         self.mse_loss = nn.MSELoss(reduction='none')
-        self.ssim = torchmetrics.image.StructuralSimilarityIndexMeasure(data_range=None)
+        self.huber_loss = nn.HuberLoss(reduction='none', delta=1.0)
 
     def forward(
         self, mel_pred, mel_postnet_pred, mel_target,
@@ -43,27 +43,25 @@ class FastSpeechLoss(nn.Module):
         mel_target_4d = mel_target.transpose(1, 2).unsqueeze(1)
         mel_postnet_4d = mel_postnet_pred.transpose(1, 2).unsqueeze(1)
         
-        # We compute SSIM only on the refined post-net prediction
-        # ssim() returns a value between -1 and 1, where 1 is perfect structural match
-        ssim_val = self.ssim(mel_postnet_4d, mel_target_4d)
+        ssim_val = structural_similarity_index_measure(mel_postnet_4d, mel_target_4d)
         ssim_loss = 1.0 - ssim_val
 
         # Combine L1 and SSIM (Weighted 0.5 to balance the gradients)
         mel_loss = mel_l1_loss + (0.5 * ssim_loss)
 
-        # Duration Loss (MSE in log-domain)
+        # Duration Loss (Huber Loss in log-domain)
         log_dur_target = torch.log(dur_target.float() + 1)
-        dur_loss = self.mse_loss(dur_pred, log_dur_target)
+        dur_loss = self.huber_loss(dur_pred, log_dur_target)
         dur_loss = dur_loss.masked_fill(~src_mask, 0.0)
         dur_loss = dur_loss.sum() / src_mask.sum()
 
-        # Pitch Loss (MSE)
-        pitch_loss = self.mse_loss(pitch_pred, pitch_target)
+        # Pitch Loss (Huber)
+        pitch_loss = self.huber_loss(pitch_pred, pitch_target)
         pitch_loss = pitch_loss.masked_fill(~src_mask, 0.0)
         pitch_loss = pitch_loss.sum() / src_mask.sum()
 
-        # Energy Loss (MSE)
-        energy_loss = self.mse_loss(energy_pred, energy_target)
+        # Energy Loss (Huber)
+        energy_loss = self.huber_loss(energy_pred, energy_target)
         energy_loss = energy_loss.masked_fill(~src_mask, 0.0)
         energy_loss = energy_loss.sum() / src_mask.sum()
 
