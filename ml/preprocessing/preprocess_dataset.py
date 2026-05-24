@@ -191,3 +191,21 @@ def preprocess_generic_dataset(
         json.dump(vocab, f, indent=4)
 
     print(f"Vocabulary saved to {vocab_path} ({len(vocab)} tokens).")
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset_name", type=str, required=True)
+    parser.add_argument("--audio_dir", type=str, required=True)
+    parser.add_argument("--textgrid_dir", type=str, required=True)
+    parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument("--num_workers", type=int, default=8)
+    args = parser.parse_args()
+
+    preprocess_generic_dataset(
+        dataset_name=args.dataset_name,
+        audio_dir=args.audio_dir,
+        textgrid_dir=args.textgrid_dir,
+        output_dir=args.output_dir,
+        num_workers=args.num_workers
+    )
