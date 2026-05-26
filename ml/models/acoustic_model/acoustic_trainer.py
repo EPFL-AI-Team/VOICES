@@ -122,9 +122,18 @@ class AcousticTrainer:
             
             g_adv_loss = torch.tensor(0.0, device=self.device)
             if self.discriminator is not None:
+                # Temporarily freeze discriminator to avoid computing gradients for its weights 
+                # during the Generator's backward pass, which would crash DDP and mathematically corrupt it.
+                for p in self.discriminator.parameters():
+                    p.requires_grad = False
+                    
                 d_fake_scores = self.discriminator(mel_refined)
                 g_adv_loss = torch.mean((d_fake_scores - 1.0) ** 2)
                 total_loss = total_loss + g_adv_loss
+                
+                # Unfreeze discriminator for its own update step later
+                for p in self.discriminator.parameters():
+                    p.requires_grad = True
             
             loss = total_loss / accumulation_steps
 
@@ -168,6 +177,8 @@ class AcousticTrainer:
     @torch.no_grad()
     def evaluate(self, val_loader) -> float:
         self.model.eval()
+        if self.discriminator is not None:
+            self.discriminator.eval()
         total_loss = 0.0
 
         for batch in val_loader:
