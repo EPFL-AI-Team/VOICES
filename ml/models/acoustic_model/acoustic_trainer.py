@@ -4,7 +4,6 @@ from typing import Tuple, Dict, cast
 from pathlib import Path
 from tqdm import tqdm
 from torch.nn.parallel import DistributedDataParallel
-from torchmetrics.functional.image import structural_similarity_index_measure
 
 class FastSpeechLoss(nn.Module):
     """Calculates the composite loss for the Acoustic Model."""
@@ -38,34 +37,10 @@ class FastSpeechLoss(nn.Module):
 
         mel_l1_loss = _masked_mel_l1(mel_pred) + _masked_mel_l1(mel_postnet_pred)
 
-        # SSIM Loss: Treats mel-spectrogram as a 2D image to heavily penalize blurriness
-        # Inputs shape is (Batch, Time, Mels). Convert to (Batch, 1, Mels, Time) for SSIM
-        mel_target_4d = mel_target.transpose(1, 2).unsqueeze(1)
-        mel_postnet_4d = mel_postnet_pred.transpose(1, 2).unsqueeze(1)
-        
-        ssim_loss = torch.tensor(0.0, device=mel_target.device)
-        batch_size = mel_target_4d.size(0)
-        valid_ssim_count = 0
-        
-        for i in range(batch_size):
-            valid_len = int(mel_mask[i].sum().item())
-            if valid_len < 11:
-                continue # SSIM requires spatial dimensions >= 11
-            
-            mel_t = mel_target_4d[i:i+1, :, :, :valid_len]
-            mel_p = mel_postnet_4d[i:i+1, :, :, :valid_len]
-            
-            d_range = max(1e-4, (mel_t.max() - mel_t.min()).item())
-            
-            ssim_val = structural_similarity_index_measure(mel_p, mel_t, data_range=d_range)
-            ssim_loss = ssim_loss + (1.0 - ssim_val)
-            valid_ssim_count += 1
-            
-        if valid_ssim_count > 0:
-            ssim_loss = ssim_loss / valid_ssim_count
-
-        # Combine L1 and SSIM (Weighted 0.5 to balance the gradients)
-        mel_loss = mel_l1_loss + (0.5 * ssim_loss)
+        # SSIM Loss is removed because it conflicts with the GAN's objective.
+        # SSIM penalizes pixel-imperfect high frequencies, while the GAN tries to generate them.
+        # We rely purely on L1 for macro-structure and GAN for micro-texture.
+        mel_loss = mel_l1_loss
 
         # Duration Loss (Huber Loss in log-domain)
         log_dur_target = torch.log(dur_target.float() + 1)
