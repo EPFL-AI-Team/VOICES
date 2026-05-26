@@ -100,7 +100,7 @@ class AcousticTrainer:
         self.rank = rank
         self.is_main_process = (rank == 0)
         
-        self.discriminator = cast(nn.Module, discriminator.to(device)) if discriminator else None
+        self.discriminator = cast(nn.Module, discriminator.to(device)) if discriminator is not None else None
         self.d_optimizer = d_optimizer
         
         self.scaler = torch.amp.GradScaler(self.device.type)
@@ -129,7 +129,7 @@ class AcousticTrainer:
 
     def train_step(self, batch: Dict, accumulation_steps: int, is_last_step: bool = True) -> Dict[str, float]:
         self.model.train()
-        if self.discriminator:
+        if self.discriminator is not None:
             self.discriminator.train()
         
         text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
@@ -146,7 +146,7 @@ class AcousticTrainer:
             )
             
             g_adv_loss = torch.tensor(0.0, device=self.device)
-            if self.discriminator:
+            if self.discriminator is not None:
                 d_fake_scores = self.discriminator(mel_refined)
                 g_adv_loss = torch.mean((d_fake_scores - 1.0) ** 2)
                 total_loss = total_loss + g_adv_loss
@@ -163,7 +163,7 @@ class AcousticTrainer:
             self.scaler.scale(loss).backward()  # type: ignore
 
         d_loss_val = 0.0
-        if self.discriminator and self.d_optimizer:
+        if self.discriminator is not None and self.d_optimizer is not None:
             with torch.amp.autocast(self.device.type):
                 # Detach generator output so gradients only flow to discriminator
                 d_fake_scores = self.discriminator(mel_refined.detach())
@@ -186,7 +186,7 @@ class AcousticTrainer:
             "total": loss.item() * accumulation_steps,
             "mel": mel_l.item(), "dur": dur_l.item(), 
             "pitch": pitch_l.item(), "energy": energy_l.item(),
-            "g_adv": g_adv_loss.item() if self.discriminator else 0.0,
+            "g_adv": g_adv_loss.item() if self.discriminator is not None else 0.0,
             "d_loss": d_loss_val
         }
 
@@ -209,7 +209,7 @@ class AcousticTrainer:
                     energy_pred, energy_tgt, src_mask, mel_mask
                 )
                 
-                if self.discriminator:
+                if self.discriminator is not None:
                     d_fake_scores = self.discriminator(mel_refined)
                     g_adv_loss = torch.mean((d_fake_scores - 1.0) ** 2)
                     loss = loss + g_adv_loss
@@ -251,7 +251,7 @@ class AcousticTrainer:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                     self.scaler.step(self.optimizer)
                     
-                    if self.discriminator and self.d_optimizer:
+                    if self.discriminator is not None and self.d_optimizer is not None:
                         self.scaler.unscale_(self.d_optimizer)
                         torch.nn.utils.clip_grad_norm_(self.discriminator.parameters(), max_norm=1.0)
                         self.scaler.step(self.d_optimizer)
@@ -261,12 +261,12 @@ class AcousticTrainer:
                     if self.scheduler:
                         self.scheduler.step()
                     self.optimizer.zero_grad(set_to_none=True)
-                    if self.d_optimizer:
+                    if self.d_optimizer is not None:
                         self.d_optimizer.zero_grad(set_to_none=True)
                     
                 if self.is_main_process:
                     postfix_dict = {"loss": f"{running_loss / (i + 1):.3f}", "mel": f"{losses['mel']:.3f}"}
-                    if self.discriminator:
+                    if self.discriminator is not None:
                         postfix_dict["d_loss"] = f"{losses['d_loss']:.3f}"
                         postfix_dict["g_adv"] = f"{losses['g_adv']:.3f}"
                     progress_bar.set_postfix(**postfix_dict)
@@ -310,7 +310,7 @@ class AcousticTrainer:
             "optimizer_state": self.optimizer.state_dict(),
         }
         
-        if self.discriminator and self.d_optimizer:
+        if self.discriminator is not None and self.d_optimizer is not None:
             if isinstance(self.discriminator, (DistributedDataParallel, nn.DataParallel)):
                 unwrapped_d = self.discriminator.module
             else:
