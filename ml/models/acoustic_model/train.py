@@ -201,7 +201,8 @@ def main():
             if is_main_process:
                 print("Compiling model via torch.compile() for fused operations...")
             model = torch.compile(model)  # type: ignore
-            discriminator = torch.compile(discriminator)  # type: ignore
+            # We explicitly DO NOT compile the discriminator because torch.compile
+            # currently has a bug with weight_norm backward passes (missing meta kernel).
         elif is_main_process:
             print("Warning: torch.compile() is not supported on this version of PyTorch.")
 
