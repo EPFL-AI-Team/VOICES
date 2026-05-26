@@ -91,6 +91,7 @@ class DistributedBucketBatchSampler(Sampler):
 
     def __iter__(self):
         import random
+        import math
         # Seed generator deterministically based on epoch
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
@@ -100,7 +101,22 @@ class DistributedBucketBatchSampler(Sampler):
             indices = torch.randperm(len(self.batches), generator=g).tolist()
             shuffled_batches = [self.batches[i] for i in indices]
         else:
-            shuffled_batches = self.batches
+            shuffled_batches = list(self.batches)
+
+        # Ensure the total number of batches is evenly divisible by num_replicas
+        if self.drop_last:
+            num_batches_per_replica = len(shuffled_batches) // self.num_replicas
+            total_batches = num_batches_per_replica * self.num_replicas
+            shuffled_batches = shuffled_batches[:total_batches]
+        else:
+            num_batches_per_replica = math.ceil(len(shuffled_batches) / self.num_replicas)
+            total_batches = num_batches_per_replica * self.num_replicas
+            padding_size = total_batches - len(shuffled_batches)
+            if padding_size > 0:
+                if padding_size <= len(shuffled_batches):
+                    shuffled_batches += shuffled_batches[:padding_size]
+                else:
+                    shuffled_batches += (shuffled_batches * math.ceil(padding_size / len(shuffled_batches)))[:padding_size]
 
         # Subsample batches for this replica/rank
         my_batches = shuffled_batches[self.rank :: self.num_replicas]
@@ -109,7 +125,11 @@ class DistributedBucketBatchSampler(Sampler):
             yield batch
 
     def __len__(self) -> int:
-        return (len(self.batches) + self.num_replicas - 1) // self.num_replicas
+        import math
+        if self.drop_last:
+            return len(self.batches) // self.num_replicas
+        else:
+            return math.ceil(len(self.batches) / self.num_replicas)
 
     def set_epoch(self, epoch: int):
         self.epoch = epoch
