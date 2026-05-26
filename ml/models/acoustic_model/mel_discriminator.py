@@ -26,12 +26,14 @@ class MelDiscriminator(nn.Module):
     def forward(self, x):
         """
         Args:
-            x (torch.Tensor): Mel-spectrograms of shape (Batch, Mels, Time) or (Batch, 1, Mels, Time)
+            x (torch.Tensor): Mel-spectrograms of shape (Batch, Time, Mels)
         Returns:
             torch.Tensor: Validity score map of shape (Batch, 1, Mels', Time')
         """
+        # Acoustic model outputs (Batch, Time, Mels).
+        # Transpose to (Batch, Mels, Time) then add channel dim -> (Batch, 1, Mels, Time)
         if x.dim() == 3:
-            x = x.unsqueeze(1)
+            x = x.transpose(1, 2).unsqueeze(1)
             
         for conv in self.convs:
             x = self.lrelu(conv(x))
