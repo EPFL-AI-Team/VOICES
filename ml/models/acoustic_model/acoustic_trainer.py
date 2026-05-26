@@ -90,7 +90,8 @@ class FastSpeechLoss(nn.Module):
 class AcousticTrainer:
     def __init__(
         self, model: nn.Module, optimizer: torch.optim.Optimizer,
-        device: torch.device, scheduler=None, ckpt_dir=None, rank: int = 0
+        device: torch.device, scheduler=None, ckpt_dir=None, rank: int = 0,
+        discriminator: nn.Module = None, d_optimizer: torch.optim.Optimizer = None
     ):
         self.model: nn.Module = cast(nn.Module, model.to(device))
         self.optimizer = optimizer
@@ -98,6 +99,9 @@ class AcousticTrainer:
         self.device = device
         self.rank = rank
         self.is_main_process = (rank == 0)
+        
+        self.discriminator = cast(nn.Module, discriminator.to(device)) if discriminator else None
+        self.d_optimizer = d_optimizer
         
         self.scaler = torch.amp.GradScaler(self.device.type)
         self.criterion = FastSpeechLoss().to(device)
@@ -125,6 +129,8 @@ class AcousticTrainer:
 
     def train_step(self, batch: Dict, accumulation_steps: int, is_last_step: bool = True) -> Dict[str, float]:
         self.model.train()
+        if self.discriminator:
+            self.discriminator.train()
         
         text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
 
@@ -139,6 +145,12 @@ class AcousticTrainer:
                 energy_pred, energy_tgt, src_mask, mel_mask
             )
             
+            g_adv_loss = torch.tensor(0.0, device=self.device)
+            if self.discriminator:
+                d_fake_scores = self.discriminator(mel_refined)
+                g_adv_loss = torch.mean((d_fake_scores - 1.0) ** 2)
+                total_loss = total_loss + g_adv_loss
+            
             loss = total_loss / accumulation_steps
 
         # Under DDP, skip gradient sync during gradient accumulation steps
@@ -150,10 +162,32 @@ class AcousticTrainer:
         else:
             self.scaler.scale(loss).backward()  # type: ignore
 
+        d_loss_val = 0.0
+        if self.discriminator and self.d_optimizer:
+            with torch.amp.autocast(self.device.type):
+                # Detach generator output so gradients only flow to discriminator
+                d_fake_scores = self.discriminator(mel_refined.detach())
+                d_real_scores = self.discriminator(mel_tgt)
+                
+                loss_d_real = torch.mean((d_real_scores - 1.0) ** 2)
+                loss_d_fake = torch.mean((d_fake_scores - 0.0) ** 2)
+                d_loss = (loss_d_real + loss_d_fake) / accumulation_steps
+                
+            d_loss_val = (loss_d_real + loss_d_fake).item()
+            
+            if is_ddp and not is_last_step:
+                d_ddp_model = cast(DistributedDataParallel, self.discriminator)
+                with d_ddp_model.no_sync():
+                    self.scaler.scale(d_loss).backward()
+            else:
+                self.scaler.scale(d_loss).backward()
+
         return {
             "total": loss.item() * accumulation_steps,
             "mel": mel_l.item(), "dur": dur_l.item(), 
-            "pitch": pitch_l.item(), "energy": energy_l.item()
+            "pitch": pitch_l.item(), "energy": energy_l.item(),
+            "g_adv": g_adv_loss.item() if self.discriminator else 0.0,
+            "d_loss": d_loss_val
         }
 
     @torch.no_grad()
@@ -174,6 +208,11 @@ class AcousticTrainer:
                     mel_coarse, mel_refined, mel_tgt, dur_pred, dur_tgt, pitch_pred, pitch_tgt,
                     energy_pred, energy_tgt, src_mask, mel_mask
                 )
+                
+                if self.discriminator:
+                    d_fake_scores = self.discriminator(mel_refined)
+                    g_adv_loss = torch.mean((d_fake_scores - 1.0) ** 2)
+                    loss = loss + g_adv_loss
             total_loss += loss.item()
 
         # Gather losses from all ranks if using DDP to log the true val loss
@@ -211,14 +250,26 @@ class AcousticTrainer:
                     self.scaler.unscale_(self.optimizer)
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                     self.scaler.step(self.optimizer)
+                    
+                    if self.discriminator and self.d_optimizer:
+                        self.scaler.unscale_(self.d_optimizer)
+                        torch.nn.utils.clip_grad_norm_(self.discriminator.parameters(), max_norm=1.0)
+                        self.scaler.step(self.d_optimizer)
+                        
                     self.scaler.update()
                     
                     if self.scheduler:
                         self.scheduler.step()
                     self.optimizer.zero_grad(set_to_none=True)
+                    if self.d_optimizer:
+                        self.d_optimizer.zero_grad(set_to_none=True)
                     
                 if self.is_main_process:
-                    progress_bar.set_postfix(loss=(running_loss / (i + 1)), mel=losses["mel"])
+                    postfix_dict = {"loss": f"{running_loss / (i + 1):.3f}", "mel": f"{losses['mel']:.3f}"}
+                    if self.discriminator:
+                        postfix_dict["d_loss"] = f"{losses['d_loss']:.3f}"
+                        postfix_dict["g_adv"] = f"{losses['g_adv']:.3f}"
+                    progress_bar.set_postfix(**postfix_dict)
 
             # Compute actual average train loss across all ranks
             if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):
@@ -253,8 +304,18 @@ class AcousticTrainer:
             
         unwrapped_model = cast(nn.Module, unwrapped_model)
         
-        torch.save({
+        save_dict = {
             "epoch": epoch, "val_loss": val_loss,
             "model_state": unwrapped_model.state_dict(),
             "optimizer_state": self.optimizer.state_dict(),
-        }, self.ckpt_dir / name)
+        }
+        
+        if self.discriminator and self.d_optimizer:
+            if isinstance(self.discriminator, (DistributedDataParallel, nn.DataParallel)):
+                unwrapped_d = self.discriminator.module
+            else:
+                unwrapped_d = self.discriminator
+            save_dict["discriminator_state"] = unwrapped_d.state_dict()
+            save_dict["d_optimizer_state"] = self.d_optimizer.state_dict()
+
+        torch.save(save_dict, self.ckpt_dir / name)
