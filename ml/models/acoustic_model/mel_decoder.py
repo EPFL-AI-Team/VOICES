@@ -62,7 +62,7 @@ class PostNet(nn.Module):
         channels: int = 512,
         kernel_size: int = 5,
         num_layers: int = 5,
-        dropout: float = 0.5,
+        dropout: float = 0.1,
     ):
         super().__init__()
         padding = (kernel_size - 1) // 2

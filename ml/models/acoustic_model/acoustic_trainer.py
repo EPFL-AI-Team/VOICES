@@ -43,8 +43,26 @@ class FastSpeechLoss(nn.Module):
         mel_target_4d = mel_target.transpose(1, 2).unsqueeze(1)
         mel_postnet_4d = mel_postnet_pred.transpose(1, 2).unsqueeze(1)
         
-        ssim_val = structural_similarity_index_measure(mel_postnet_4d, mel_target_4d)
-        ssim_loss = 1.0 - ssim_val
+        ssim_loss = torch.tensor(0.0, device=mel_target.device)
+        batch_size = mel_target_4d.size(0)
+        valid_ssim_count = 0
+        
+        for i in range(batch_size):
+            valid_len = int(mel_mask[i].sum().item())
+            if valid_len < 11:
+                continue # SSIM requires spatial dimensions >= 11
+            
+            mel_t = mel_target_4d[i:i+1, :, :, :valid_len]
+            mel_p = mel_postnet_4d[i:i+1, :, :, :valid_len]
+            
+            d_range = max(1e-4, (mel_t.max() - mel_t.min()).item())
+            
+            ssim_val = structural_similarity_index_measure(mel_p, mel_t, data_range=d_range)
+            ssim_loss = ssim_loss + (1.0 - ssim_val)
+            valid_ssim_count += 1
+            
+        if valid_ssim_count > 0:
+            ssim_loss = ssim_loss / valid_ssim_count
 
         # Combine L1 and SSIM (Weighted 0.5 to balance the gradients)
         mel_loss = mel_l1_loss + (0.5 * ssim_loss)
