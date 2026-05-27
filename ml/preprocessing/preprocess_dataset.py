@@ -162,11 +162,14 @@ def preprocess_generic_dataset(
     skipped_error = 0
     
     with ThreadPoolExecutor(max_workers=num_workers) as executor:
-        futures = [executor.submit(_process_single_file, *item) for item in work_items]
+        # Using a dictionary to hold futures allows us to delete them as they complete
+        futures = {executor.submit(_process_single_file, *item): item for item in work_items}
+        
         for future in tqdm(as_completed(futures), total=len(futures), desc=f"Processing {dataset_name}"):
             result = future.result()
             if result is None:
                 skipped_error += 1
+                del futures[future]
                 continue
 
             phonemes_ids = []
@@ -188,8 +191,15 @@ def preprocess_generic_dataset(
                 "target_waveform": result["target_waveform"],
             }, result["out_path"])
             
-            # Explicitly delete the result dictionary to free memory immediately
+            # CRITICAL OOM FIX:
+            # The future object caches the returned value in memory even after .result() is called.
+            # Emptying the dictionary physically frees the large tensors.
+            result.clear()
             del result
+            
+            # Remove the future from our tracking dict so it can be fully garbage collected
+            del futures[future]
+            
             results_processed_count += 1
 
     total_skipped = skipped_missing + skipped_error
