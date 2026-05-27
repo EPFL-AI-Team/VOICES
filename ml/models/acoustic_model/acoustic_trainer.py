@@ -4,6 +4,7 @@ from typing import Tuple, Dict, cast
 from pathlib import Path
 from tqdm import tqdm
 from torch.nn.parallel import DistributedDataParallel
+from ml.models.acoustic_model.stft_loss import MultiResolutionSTFTLoss
 
 class FastSpeechLoss(nn.Module):
     """Calculates the composite loss for the Acoustic Model."""
@@ -87,7 +88,8 @@ class AcousticTrainer:
     def __init__(
         self, model: nn.Module, optimizer: torch.optim.Optimizer,
         device: torch.device, scheduler=None, ckpt_dir=None, rank: int = 0,
-        discriminator: nn.Module = None, d_optimizer: torch.optim.Optimizer = None
+        discriminator: nn.Module = None, d_optimizer: torch.optim.Optimizer = None,
+        vocoder: nn.Module = None
     ):
         self.model: nn.Module = cast(nn.Module, model.to(device))
         self.optimizer = optimizer
@@ -98,6 +100,9 @@ class AcousticTrainer:
         
         self.discriminator = cast(nn.Module, discriminator.to(device)) if discriminator is not None else None
         self.d_optimizer = d_optimizer
+        
+        self.vocoder = cast(nn.Module, vocoder.to(device)) if vocoder is not None else None
+        self.stft_loss = MultiResolutionSTFTLoss().to(device) if self.vocoder is not None else None
         
         self.scaler = torch.amp.GradScaler(self.device.type)
         self.criterion = FastSpeechLoss().to(device)
@@ -120,7 +125,8 @@ class AcousticTrainer:
             batch["mel_mask"].to(self.device, non_blocking=True),
             batch["target_durations"].to(self.device, non_blocking=True),
             batch["target_pitch"].to(self.device, non_blocking=True),
-            batch["target_energy"].to(self.device, non_blocking=True)
+            batch["target_energy"].to(self.device, non_blocking=True),
+            batch["target_waveform"].to(self.device, non_blocking=True)
         )
 
     def train_step(self, batch: Dict, accumulation_steps: int, is_last_step: bool = True) -> Dict[str, float]:
@@ -128,7 +134,7 @@ class AcousticTrainer:
         if self.discriminator is not None:
             self.discriminator.train()
         
-        text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
+        text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt, audio_tgt = self._unpack_batch(batch)
 
         with torch.amp.autocast(self.device.type):
             mel_refined, mel_coarse, dur_pred, pitch_pred, energy_pred = self.model(
@@ -149,16 +155,19 @@ class AcousticTrainer:
                 for p in self.discriminator.parameters():
                     p.requires_grad = False
                     
-                d_fake_scores, fmaps_fake = self.discriminator(mel_refined, return_fmaps=True)
+                d_fake_scores_list, fmaps_fake_list = self.discriminator(mel_refined, return_fmaps=True)
                 with torch.no_grad():
-                    _, fmaps_real = self.discriminator(mel_tgt, return_fmaps=True)
+                    _, fmaps_real_list = self.discriminator(mel_tgt, return_fmaps=True)
                     
-                g_adv_loss = torch.mean((d_fake_scores - 1.0) ** 2)
-                
-                # Feature Matching Loss (L1 between intermediate representations)
+                g_adv_loss = torch.tensor(0.0, device=self.device)
                 fm_l = 0.0
-                for fm_f, fm_r in zip(fmaps_fake, fmaps_real):
-                    fm_l += torch.mean(torch.abs(fm_f - fm_r))
+                
+                # Multi-Scale GAN loss & Feature Matching Loss
+                for d_fake_scores, fmaps_fake, fmaps_real in zip(d_fake_scores_list, fmaps_fake_list, fmaps_real_list):
+                    g_adv_loss += torch.mean((d_fake_scores - 1.0) ** 2)
+                    for fm_f, fm_r in zip(fmaps_fake, fmaps_real):
+                        fm_l += torch.mean(torch.abs(fm_f - fm_r))
+                        
                 fm_loss = fm_l * 2.0  # Scale factor for FM loss
                 
                 total_loss = total_loss + g_adv_loss + fm_loss
@@ -166,6 +175,18 @@ class AcousticTrainer:
                 # Unfreeze discriminator for its own update step later
                 for p in self.discriminator.parameters():
                     p.requires_grad = True
+                    
+            stft_l = torch.tensor(0.0, device=self.device)
+            if self.vocoder is not None and self.stft_loss is not None:
+                # Vocoder expects (B, 80, T), but mels might be (B, T, 80) depending on the model.
+                mel_ref_v = mel_refined.transpose(1, 2) if mel_refined.size(-1) == 80 else mel_refined
+                
+                audio_pred = self.vocoder(mel_ref_v).squeeze(1)
+                
+                # We no longer synthesize audio_target from mel_tgt. 
+                # We use the true physical human waveform directly from the DataLoader.
+                stft_l = self.stft_loss(audio_pred, audio_tgt)
+                total_loss = total_loss + stft_l
             
             loss = total_loss / accumulation_steps
 
@@ -182,11 +203,16 @@ class AcousticTrainer:
         if self.discriminator is not None and self.d_optimizer is not None:
             with torch.amp.autocast(self.device.type):
                 # Detach generator output so gradients only flow to discriminator
-                d_fake_scores = self.discriminator(mel_refined.detach())
-                d_real_scores = self.discriminator(mel_tgt)
+                d_fake_scores_list = self.discriminator(mel_refined.detach())
+                d_real_scores_list = self.discriminator(mel_tgt)
                 
-                loss_d_real = torch.mean((d_real_scores - 1.0) ** 2)
-                loss_d_fake = torch.mean((d_fake_scores - 0.0) ** 2)
+                loss_d_real = torch.tensor(0.0, device=self.device)
+                loss_d_fake = torch.tensor(0.0, device=self.device)
+                
+                for d_fake_scores, d_real_scores in zip(d_fake_scores_list, d_real_scores_list):
+                    loss_d_real += torch.mean((d_real_scores - 1.0) ** 2)
+                    loss_d_fake += torch.mean((d_fake_scores - 0.0) ** 2)
+                    
                 d_loss = (loss_d_real + loss_d_fake) / accumulation_steps
                 
             d_loss_val = (loss_d_real + loss_d_fake).item()
@@ -204,6 +230,7 @@ class AcousticTrainer:
             "pitch": pitch_l.item(), "energy": energy_l.item(),
             "g_adv": g_adv_loss.item() if self.discriminator is not None else 0.0,
             "fm_loss": fm_loss.item() if self.discriminator is not None else 0.0,
+            "stft_loss": stft_l.item() if self.vocoder is not None else 0.0,
             "d_loss": d_loss_val
         }
 
@@ -215,7 +242,7 @@ class AcousticTrainer:
         total_loss = 0.0
 
         for batch in val_loader:
-            text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt = self._unpack_batch(batch)
+            text, src_mask, mel_tgt, mel_mask, dur_tgt, pitch_tgt, energy_tgt, audio_tgt = self._unpack_batch(batch)
 
             with torch.amp.autocast(self.device.type):
                 mel_refined, mel_coarse, dur_pred, pitch_pred, energy_pred = self.model(
@@ -229,9 +256,19 @@ class AcousticTrainer:
                 )
                 
                 if self.discriminator is not None:
-                    d_fake_scores = self.discriminator(mel_refined)
-                    g_adv_loss = torch.mean((d_fake_scores - 1.0) ** 2)
+                    d_fake_scores_list = self.discriminator(mel_refined)
+                    g_adv_loss = torch.tensor(0.0, device=self.device)
+                    for d_fake_scores in d_fake_scores_list:
+                        g_adv_loss += torch.mean((d_fake_scores - 1.0) ** 2)
                     loss = loss + g_adv_loss
+                    
+                if self.vocoder is not None and self.stft_loss is not None:
+                    mel_ref_v = mel_refined.transpose(1, 2) if mel_refined.size(-1) == 80 else mel_refined
+                    audio_pred = self.vocoder(mel_ref_v).squeeze(1)
+                    
+                    stft_l = self.stft_loss(audio_pred, audio_tgt)
+                    loss = loss + stft_l
+                    
             total_loss += loss.item()
 
         # Gather losses from all ranks if using DDP to log the true val loss

@@ -15,8 +15,9 @@ if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 from ml.models.acoustic_model.model import AcousticModel
-from ml.models.acoustic_model.mel_discriminator import MelDiscriminator
+from ml.models.acoustic_model.mel_discriminator import MultiScaleMelDiscriminator
 from ml.models.acoustic_model.acoustic_trainer import AcousticTrainer
+from ml.models.hifigan.generator import Generator as HiFiGANGenerator
 from ml.preprocessing.acoustic_data import PrecomputedAcousticDataset, acoustic_collate_fn, DistributedBucketBatchSampler
 
 def main():
@@ -194,7 +195,7 @@ def main():
         num_mels=80
     ).to(device)
 
-    discriminator: nn.Module = MelDiscriminator().to(device)
+    discriminator: nn.Module = MultiScaleMelDiscriminator().to(device)
 
     if compile_model:
         if hasattr(torch, "compile"):
@@ -214,6 +215,35 @@ def main():
             print(f"Utilizing {torch.cuda.device_count()} GPUs via DataParallel.")
         model = nn.DataParallel(model)
         discriminator = nn.DataParallel(discriminator)
+
+    # ---------------------------------------------------------
+    # Differentiable Vocoder Pass-Through Initialization
+    # ---------------------------------------------------------
+    vocoder_ckpt_path = data_root.parent / "ml" / "models" / "hifigan" / "checkpoints" / "g_best.pt"
+    vocoder = None
+    if vocoder_ckpt_path.exists():
+        if is_main_process:
+            print(f"Loading frozen Vocoder from {vocoder_ckpt_path} for Differentiable Pass-Through...")
+        vocoder = HiFiGANGenerator(n_mels=80)
+        v_ckpt = torch.load(vocoder_ckpt_path, map_location=device, weights_only=True)
+        if "generator" in v_ckpt:
+            vocoder.load_state_dict(v_ckpt["generator"])
+        else:
+            vocoder.load_state_dict(v_ckpt)
+        
+        vocoder.remove_weight_norm()
+        vocoder.to(device)
+        vocoder.eval()
+        for p in vocoder.parameters():
+            p.requires_grad = False
+            
+        if ddp:
+            vocoder = DDP(vocoder, device_ids=[local_rank], output_device=local_rank)
+        elif torch.cuda.device_count() > 1:
+            vocoder = nn.DataParallel(vocoder)
+    else:
+        if is_main_process:
+            print(f"WARNING: Vocoder checkpoint not found at {vocoder_ckpt_path}. Differentiable Pass-Through disabled.")
 
     # Optimizer with fused CUDA kernel optimization
     fused_opt = False
@@ -257,7 +287,8 @@ def main():
         ckpt_dir=ckpt_dir,
         rank=rank,
         discriminator=discriminator,
-        d_optimizer=d_optimizer
+        d_optimizer=d_optimizer,
+        vocoder=vocoder
     )
 
     start_epoch = 0

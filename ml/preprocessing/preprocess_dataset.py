@@ -89,6 +89,9 @@ def _process_single_file(
         phone_energy = average_by_duration(features["energy"], durations)
 
         speaker_name = Path(wav_path_str).parent.name
+        
+        # Extract 1D waveform and truncate mathematically to perfectly align with mel frames
+        target_waveform = waveform.squeeze(0)[: mel_frames * 256]
 
         return {
             "phonemes_raw": phonemes_raw,
@@ -97,6 +100,7 @@ def _process_single_file(
             "pitch": phone_pitch,
             "energy": phone_energy,
             "speaker_name": speaker_name,
+            "target_waveform": target_waveform,
             "out_path": out_path_str,
             "dataset_name": dataset_name,
         }
@@ -182,6 +186,7 @@ def preprocess_generic_dataset(
             "target_durations": torch.tensor(result["durations"], dtype=torch.long),
             "target_pitch": result["pitch"],
             "target_energy": result["energy"],
+            "target_waveform": result["target_waveform"],
         }, result["out_path"])
 
     total_skipped = skipped_missing + skipped_error

@@ -150,6 +150,7 @@ def acoustic_collate_fn(batch):
     target_durations = [b["target_durations"] for b in batch]
     target_pitch = [b["target_pitch"] for b in batch]
     target_energy = [b["target_energy"] for b in batch]
+    target_waveform = [b["target_waveform"] for b in batch]
 
     # Pad sequences
     # 0 is assumed to be the padding token ID for text
@@ -161,6 +162,9 @@ def acoustic_collate_fn(batch):
     dur_padded = pad_sequence(target_durations, batch_first=True, padding_value=0)
     pitch_padded = pad_sequence(target_pitch, batch_first=True, padding_value=0.0)
     energy_padded = pad_sequence(target_energy, batch_first=True, padding_value=0.0)
+    
+    # Pad waveforms with strict 0.0 absolute silence to prevent DC offset penalties
+    waveform_padded = pad_sequence(target_waveform, batch_first=True, padding_value=0.0)
 
     # Create Boolean Masks (True = Valid, False = Pad)
     src_mask = (text_padded != 0)
@@ -177,5 +181,6 @@ def acoustic_collate_fn(batch):
         "mel_mask": mel_mask,
         "target_durations": dur_padded,
         "target_pitch": pitch_padded,
-        "target_energy": energy_padded
+        "target_energy": energy_padded,
+        "target_waveform": waveform_padded
     }
