@@ -166,7 +166,7 @@ def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
 
 
 @torch.no_grad()
-def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device: torch.device, speed_control: float = 1.0, pitch_control: float = 1.0, energy_control: float = 1.0):
+def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device: torch.device, speed_control: float = 1.0, pitch_control: float = 1.0, energy_control: float = 1.0, temperature: float = 0.33):
     """Main synthesis pipeline execution."""
     print(f"\nProcessing text: \"{text}\"")
     
@@ -190,7 +190,8 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         target_energy=None,
         speed_control=speed_control,
         pitch_control=pitch_control,
-        energy_control=energy_control
+        energy_control=energy_control,
+        mdn_temperature=temperature
     )
     
     # Bridge the acoustic (standardized) -> vocoder (dB) mel domains:
@@ -271,6 +272,7 @@ def main():
     p.add_argument("--speed", type=float, default=1.0, help="Speed control multiplier (e.g. 0.8 is slower)")
     p.add_argument("--pitch", type=float, default=1.0, help="Pitch control multiplier")
     p.add_argument("--energy", type=float, default=1.0, help="Energy control multiplier")
+    p.add_argument("--temperature", type=float, default=0.33, help="MDN Sampling temperature (lower = more stable/average pacing)")
     args = p.parse_args()
 
     device = torch.device(args.device)
@@ -325,7 +327,7 @@ def main():
         text_input = args.text.strip()
         audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(
             text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device,
-            speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy
+            speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy, temperature=args.temperature
         )
         
         # Save mel plots and raw tensor data
@@ -371,7 +373,7 @@ def main():
             try:
                 audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(
                     text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device,
-                    speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy
+                    speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy, temperature=args.temperature
                 )
                 
                 # Save mel data and plot

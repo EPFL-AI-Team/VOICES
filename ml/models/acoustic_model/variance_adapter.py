@@ -151,6 +151,7 @@ class VarianceAdapter(nn.Module):
         speed_control: float = 1.0,
         pitch_control: float = 1.0,
         energy_control: float = 1.0,
+        mdn_temperature: float = 1.0,
     ):
         """
         Executes the forward pass, applying teacher forcing if target distributions are provided.
@@ -181,14 +182,14 @@ class VarianceAdapter(nn.Module):
             use_durations = target_durations
         else:
             # log-duration -> integer frame counts
-            sampled_dur = self._sample_from_mdn(predicted_durations)
+            sampled_dur = self._sample_from_mdn(predicted_durations, temperature=mdn_temperature)
             use_durations = torch.clamp(
                 torch.round((torch.exp(sampled_dur) - 1) / speed_control).long(),
                 min=0,
             )
             
-        use_pitch = target_pitch if target_pitch is not None else (self._sample_from_mdn(predicted_pitch) * pitch_control)
-        use_energy = target_energy if target_energy is not None else (self._sample_from_mdn(predicted_energy) * energy_control)
+        use_pitch = target_pitch if target_pitch is not None else (self._sample_from_mdn(predicted_pitch, temperature=mdn_temperature) * pitch_control)
+        use_energy = target_energy if target_energy is not None else (self._sample_from_mdn(predicted_energy, temperature=mdn_temperature) * energy_control)
 
         # Zero out durations at padded positions so they don't get expanded into the frame sequence.
         if src_mask is not None:
