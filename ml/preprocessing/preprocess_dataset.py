@@ -158,39 +158,42 @@ def preprocess_generic_dataset(
 
     print(f"Preprocessing {len(work_items)} files using {num_workers} threads...")
 
-    results = []
+    results_processed_count = 0
+    skipped_error = 0
+    
     with ThreadPoolExecutor(max_workers=num_workers) as executor:
         futures = [executor.submit(_process_single_file, *item) for item in work_items]
         for future in tqdm(as_completed(futures), total=len(futures), desc=f"Processing {dataset_name}"):
-            results.append(future.result())
+            result = future.result()
+            if result is None:
+                skipped_error += 1
+                continue
 
-    skipped_error = 0
-    for result in results:
-        if result is None:
-            skipped_error += 1
-            continue
+            phonemes_ids = []
+            for phone in result["phonemes_raw"]:
+                phone_up = phone.upper()
+                phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
+                if phone_clean not in vocab:
+                    vocab[phone_clean] = len(vocab)
+                phonemes_ids.append(vocab[phone_clean])
 
-        phonemes_ids = []
-        for phone in result["phonemes_raw"]:
-            phone_up = phone.upper()
-            phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
-            if phone_clean not in vocab:
-                vocab[phone_clean] = len(vocab)
-            phonemes_ids.append(vocab[phone_clean])
-
-        torch.save({
-            "dataset_source": result["dataset_name"],
-            "speaker_id": result["speaker_name"],
-            "text_tokens": torch.tensor(phonemes_ids, dtype=torch.long),
-            "mel_target": result["mel"],
-            "target_durations": torch.tensor(result["durations"], dtype=torch.long),
-            "target_pitch": result["pitch"],
-            "target_energy": result["energy"],
-            "target_waveform": result["target_waveform"],
-        }, result["out_path"])
+            torch.save({
+                "dataset_source": result["dataset_name"],
+                "speaker_id": result["speaker_name"],
+                "text_tokens": torch.tensor(phonemes_ids, dtype=torch.long),
+                "mel_target": result["mel"],
+                "target_durations": torch.tensor(result["durations"], dtype=torch.long),
+                "target_pitch": result["pitch"],
+                "target_energy": result["energy"],
+                "target_waveform": result["target_waveform"],
+            }, result["out_path"])
+            
+            # Explicitly delete the result dictionary to free memory immediately
+            del result
+            results_processed_count += 1
 
     total_skipped = skipped_missing + skipped_error
-    print(f"Done. Saved {len(results) - skipped_error} files, skipped {total_skipped} total.")
+    print(f"Done. Saved {results_processed_count} files, skipped {total_skipped} total.")
 
     with open(vocab_path, 'w', encoding='utf-8') as f:
         json.dump(vocab, f, indent=4)
