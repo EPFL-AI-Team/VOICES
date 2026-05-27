@@ -89,7 +89,7 @@ class AcousticTrainer:
         self, model: nn.Module, optimizer: torch.optim.Optimizer,
         device: torch.device, scheduler=None, ckpt_dir=None, rank: int = 0,
         discriminator: nn.Module = None, d_optimizer: torch.optim.Optimizer = None,
-        vocoder: nn.Module = None
+        vocoder: nn.Module = None, disable_gan: bool = False
     ):
         self.model: nn.Module = cast(nn.Module, model.to(device))
         self.optimizer = optimizer
@@ -100,6 +100,7 @@ class AcousticTrainer:
         
         self.discriminator = cast(nn.Module, discriminator.to(device)) if discriminator is not None else None
         self.d_optimizer = d_optimizer
+        self.disable_gan = disable_gan
         
         self.vocoder = cast(nn.Module, vocoder.to(device)) if vocoder is not None else None
         self.stft_loss = MultiResolutionSTFTLoss().to(device) if self.vocoder is not None else None
@@ -149,7 +150,7 @@ class AcousticTrainer:
             
             g_adv_loss = torch.tensor(0.0, device=self.device)
             fm_loss = torch.tensor(0.0, device=self.device)
-            if self.discriminator is not None:
+            if self.discriminator is not None and not self.disable_gan:
                 # Temporarily freeze discriminator to avoid computing gradients for its weights 
                 # during the Generator's backward pass, which would crash DDP and mathematically corrupt it.
                 for p in self.discriminator.parameters():
@@ -200,7 +201,7 @@ class AcousticTrainer:
             self.scaler.scale(loss).backward()  # type: ignore
 
         d_loss_val = 0.0
-        if self.discriminator is not None and self.d_optimizer is not None:
+        if self.discriminator is not None and self.d_optimizer is not None and not self.disable_gan:
             with torch.amp.autocast(self.device.type):
                 # Detach generator output so gradients only flow to discriminator
                 d_fake_scores_list = self.discriminator(mel_refined.detach())
@@ -228,8 +229,8 @@ class AcousticTrainer:
             "total": loss.item() * accumulation_steps,
             "mel": mel_l.item(), "dur": dur_l.item(), 
             "pitch": pitch_l.item(), "energy": energy_l.item(),
-            "g_adv": g_adv_loss.item() if self.discriminator is not None else 0.0,
-            "fm_loss": fm_loss.item() if self.discriminator is not None else 0.0,
+            "g_adv": g_adv_loss.item() if (self.discriminator is not None and not self.disable_gan) else 0.0,
+            "fm_loss": fm_loss.item() if (self.discriminator is not None and not self.disable_gan) else 0.0,
             "stft_loss": stft_l.item() if self.vocoder is not None else 0.0,
             "d_loss": d_loss_val
         }
@@ -255,7 +256,7 @@ class AcousticTrainer:
                     energy_pred, energy_tgt, src_mask, mel_mask
                 )
                 
-                if self.discriminator is not None:
+                if self.discriminator is not None and not self.disable_gan:
                     d_fake_scores_list = self.discriminator(mel_refined)
                     g_adv_loss = torch.tensor(0.0, device=self.device)
                     for d_fake_scores in d_fake_scores_list:
@@ -307,7 +308,7 @@ class AcousticTrainer:
                     torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
                     self.scaler.step(self.optimizer)
                     
-                    if self.discriminator is not None and self.d_optimizer is not None:
+                    if self.discriminator is not None and self.d_optimizer is not None and not self.disable_gan:
                         self.scaler.unscale_(self.d_optimizer)
                         torch.nn.utils.clip_grad_norm_(self.discriminator.parameters(), max_norm=1.0)
                         self.scaler.step(self.d_optimizer)
@@ -322,7 +323,7 @@ class AcousticTrainer:
                     
                 if self.is_main_process:
                     postfix_dict = {"loss": f"{running_loss / (i + 1):.3f}", "mel": f"{losses['mel']:.3f}"}
-                    if self.discriminator is not None:
+                    if self.discriminator is not None and not self.disable_gan:
                         postfix_dict["d_loss"] = f"{losses['d_loss']:.3f}"
                         postfix_dict["g_adv"] = f"{losses['g_adv']:.3f}"
                     progress_bar.set_postfix(**postfix_dict)

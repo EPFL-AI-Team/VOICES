@@ -127,6 +127,15 @@ class VarianceAdapter(nn.Module):
         
     def _sample_from_mdn(self, mdn_out: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
         num_mixtures = mdn_out.size(-1) // 3
+        
+        if temperature <= 0.0:
+            # Deterministic MDN Test (Argmax Bypass)
+            pi_logits = mdn_out[..., :num_mixtures]
+            mu = mdn_out[..., num_mixtures:2*num_mixtures]
+            mix_idx = torch.argmax(pi_logits, dim=-1).unsqueeze(-1)
+            sampled_mu = torch.gather(mu, -1, mix_idx).squeeze(-1)
+            return sampled_mu
+
         pi_logits = mdn_out[..., :num_mixtures] / temperature
         mu = mdn_out[..., num_mixtures:2*num_mixtures]
         log_sigma = mdn_out[..., 2*num_mixtures:]

@@ -279,6 +279,10 @@ def main():
         pct_start=0.05,  # 5% of training used for warmup
     )
 
+    disable_gan = False
+    if is_main_process and disable_gan:
+        print("\nWARNING: GAN loss and discriminator training are TEMPORARILY DISABLED (VOICES_DISABLE_GAN=1).\n")
+
     trainer = AcousticTrainer(
         model=model,
         optimizer=optimizer,
@@ -288,7 +292,8 @@ def main():
         rank=rank,
         discriminator=discriminator,
         d_optimizer=d_optimizer,
-        vocoder=vocoder
+        vocoder=vocoder,
+        disable_gan=disable_gan
     )
 
     start_epoch = 0

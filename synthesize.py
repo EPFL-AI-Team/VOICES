@@ -115,7 +115,9 @@ def load_vocoder(ckpt_path: Path, device: torch.device):
 
 @torch.no_grad()
 def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
-    """Runs G2P to convert text string to raw ARPAbet phoneme list."""
+    """Runs G2P to convert text string to raw ARPAbet phoneme list, preserving punctuation."""
+    import re
+    
     src_ids = g_tok.encode(text, max_length=None)
     src = torch.tensor([src_ids], dtype=torch.long, device=device)
     src_mask = (src != g_tok.pad_id).unsqueeze(1).unsqueeze(1)
@@ -132,8 +134,34 @@ def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
     if p_tok.eos_id in gen_list:
         gen_list = gen_list[: gen_list.index(p_tok.eos_id)]
 
-    phonemes = p_tok.decode(gen_list)
-    return phonemes
+    raw_phonemes = p_tok.decode(gen_list)
+    
+    # Align punctuation from the original text into the generated phonemes
+    text_tokens = re.findall(r"[\w']+|[.,!?;:-]", text)
+    
+    ph_words = []
+    current_ph = []
+    for p in raw_phonemes:
+        if p == " ":
+            if current_ph:
+                ph_words.append(current_ph)
+                current_ph = []
+        else:
+            current_ph.append(p)
+    if current_ph:
+        ph_words.append(current_ph)
+        
+    out_phonemes = []
+    ph_idx = 0
+    for t in text_tokens:
+        if t in (".", ",", "?", "!", ";", "-"):
+            out_phonemes.append(t)
+        else:
+            if ph_idx < len(ph_words):
+                out_phonemes.extend(ph_words[ph_idx])
+                ph_idx += 1
+                
+    return out_phonemes
 
 
 def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
@@ -145,6 +173,10 @@ def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
         # Clean G2P stress digits (e.g. AH0 -> AH, ER1 -> ER)
         phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
         
+        # Ignore literal spaces between words, as humans don't pause between every word
+        if phone_clean == " ":
+            continue
+            
         # Handle punctuation mapping to pause/silence tokens
         if phone_clean in (".", ",", "?", "!", ";", "-"):
             phone_clean = "sil"
@@ -195,15 +227,12 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
     )
     
     # Bridge the acoustic (standardized) -> vocoder (dB) mel domains:
-    # instance-normalize, then rescale to the vocoder's training stats.
-    VOCODER_MEL_DB_MEAN = -19.597
-    VOCODER_MEL_DB_STD = 16.759
+    # Denormalize using the global training statistics.
+    mel_mean = acoustic_stats["mel_mean"] if acoustic_stats else -20.7357
+    mel_std = acoustic_stats["mel_std"] if acoustic_stats else 16.490
 
-    mel_pred = (mel_pred - mel_pred.mean()) / (mel_pred.std() + 1e-8)
-    mel_pred = mel_pred * VOCODER_MEL_DB_STD + VOCODER_MEL_DB_MEAN
-    
-    mel_coarse_pred = (mel_coarse_pred - mel_coarse_pred.mean()) / (mel_coarse_pred.std() + 1e-8)
-    mel_coarse_pred = mel_coarse_pred * VOCODER_MEL_DB_STD + VOCODER_MEL_DB_MEAN
+    mel_pred = mel_pred * mel_std + mel_mean
+    mel_coarse_pred = mel_coarse_pred * mel_std + mel_mean
         
     print(f"  -> Generated Refined Mel shape: {mel_pred.shape}")
     print(f"  -> Generated Coarse Mel shape: {mel_coarse_pred.shape}")
