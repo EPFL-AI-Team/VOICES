@@ -219,7 +219,7 @@ def main():
     # ---------------------------------------------------------
     # Differentiable Vocoder Pass-Through Initialization
     # ---------------------------------------------------------
-    vocoder_ckpt_path = data_root.parent / "ml" / "models" / "hifigan" / "checkpoints" / "g_best.pt"
+    vocoder_ckpt_path = data_root.parent / "ml" / "models" / "hifigan" / "checkpoints" / "best.pt"
     vocoder = None
     if vocoder_ckpt_path.exists():
         if is_main_process:
