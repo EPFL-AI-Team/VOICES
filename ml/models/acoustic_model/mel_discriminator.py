@@ -23,20 +23,27 @@ class MelDiscriminator(nn.Module):
         self.post_conv = weight_norm(nn.Conv2d(512, 1, kernel_size=(3, 3), padding=(1, 1)))
         self.lrelu = nn.LeakyReLU(0.1, inplace=True)
 
-    def forward(self, x):
+    def forward(self, x, return_fmaps=False):
         """
         Args:
             x (torch.Tensor): Mel-spectrograms of shape (Batch, Time, Mels)
+            return_fmaps (bool): If True, returns (validity_score, list_of_feature_maps)
         Returns:
-            torch.Tensor: Validity score map of shape (Batch, 1, Mels', Time')
+            torch.Tensor or Tuple: Validity score map of shape (Batch, 1, Mels', Time')
+                                   and optionally the intermediate feature maps.
         """
         # Acoustic model outputs (Batch, Time, Mels).
         # Transpose to (Batch, Mels, Time) then add channel dim -> (Batch, 1, Mels, Time)
         if x.dim() == 3:
             x = x.transpose(1, 2).unsqueeze(1)
             
+        fmaps = []
         for conv in self.convs:
             x = self.lrelu(conv(x))
+            fmaps.append(x)
             
         out = self.post_conv(x)
+        
+        if return_fmaps:
+            return out, fmaps
         return out

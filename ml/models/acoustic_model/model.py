@@ -30,6 +30,9 @@ class AcousticModel(nn.Module):
         target_durations: Optional[torch.Tensor] = None,
         target_pitch: Optional[torch.Tensor] = None,
         target_energy: Optional[torch.Tensor] = None,
+        speed_control: float = 1.0,
+        pitch_control: float = 1.0,
+        energy_control: float = 1.0,
     ):
         # 1. Expand 2D masks to 4D for multi-head attention broadcasting.
         # Explicitly expand the query dimension (dim=2) to avoid torch.compile / Triton broadcasting bugs.
@@ -41,7 +44,8 @@ class AcousticModel(nn.Module):
 
         # 3. Variance Adaptation
         regulated_text, p_durations, p_pitch, p_energy = self.variance_adapter(
-            encoded_text, src_mask, target_durations, target_pitch, target_energy
+            encoded_text, src_mask, target_durations, target_pitch, target_energy,
+            speed_control, pitch_control, energy_control
         )
 
         # Align regulated_text temporal length with ground-truth mel_mask length.

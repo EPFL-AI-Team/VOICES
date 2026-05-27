@@ -166,7 +166,7 @@ def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
 
 
 @torch.no_grad()
-def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device: torch.device):
+def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device: torch.device, speed_control: float = 1.0, pitch_control: float = 1.0, energy_control: float = 1.0):
     """Main synthesis pipeline execution."""
     print(f"\nProcessing text: \"{text}\"")
     
@@ -187,7 +187,10 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         mel_mask=None,
         target_durations=None,
         target_pitch=None,
-        target_energy=None
+        target_energy=None,
+        speed_control=speed_control,
+        pitch_control=pitch_control,
+        energy_control=energy_control
     )
     
     # Bridge the acoustic (standardized) -> vocoder (dB) mel domains:
@@ -265,6 +268,9 @@ def main():
     p.add_argument("--device", type=str, 
                    default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu",
                    help="Computation device")
+    p.add_argument("--speed", type=float, default=1.0, help="Speed control multiplier (e.g. 0.8 is slower)")
+    p.add_argument("--pitch", type=float, default=1.0, help="Pitch control multiplier")
+    p.add_argument("--energy", type=float, default=1.0, help="Energy control multiplier")
     args = p.parse_args()
 
     device = torch.device(args.device)
@@ -317,7 +323,10 @@ def main():
     if args.text:
         # Single sentence mode
         text_input = args.text.strip()
-        audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
+        audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(
+            text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device,
+            speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy
+        )
         
         # Save mel plots and raw tensor data
         save_mel_plot(mel_ref, out_dir / "mel_spectrogram_refined.png")
@@ -360,7 +369,10 @@ def main():
                 break
                 
             try:
-                audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device)
+                audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(
+                    text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device,
+                    speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy
+                )
                 
                 # Save mel data and plot
                 save_mel_plot(mel_ref, out_dir / f"mel_refined_{index}.png")

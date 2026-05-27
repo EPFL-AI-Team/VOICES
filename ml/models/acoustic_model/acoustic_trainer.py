@@ -10,8 +10,35 @@ class FastSpeechLoss(nn.Module):
     def __init__(self):
         super().__init__()
         self.l1_loss = nn.L1Loss(reduction='none')
-        self.mse_loss = nn.MSELoss(reduction='none')
-        self.huber_loss = nn.HuberLoss(reduction='none', delta=1.0)
+
+    def mdn_loss(self, mdn_out, target, mask=None):
+        """
+        Computes Negative Log-Likelihood for Mixture Density Network outputs.
+        mdn_out: (B, T, num_mixtures * 3)
+        target: (B, T)
+        mask: (B, T)
+        """
+        num_mixtures = mdn_out.size(-1) // 3
+        pi_logits = mdn_out[..., :num_mixtures]
+        mu = mdn_out[..., num_mixtures:2*num_mixtures]
+        log_sigma = mdn_out[..., 2*num_mixtures:]
+        # Add epsilon for numerical stability
+        sigma = torch.exp(log_sigma) + 1e-6
+        
+        normal_dist = torch.distributions.Normal(mu, sigma)
+        log_prob_normal = normal_dist.log_prob(target.unsqueeze(-1))
+        
+        log_pi = torch.log_softmax(pi_logits, dim=-1)
+        
+        # log_sum_exp trick
+        log_prob = torch.logsumexp(log_pi + log_prob_normal, dim=-1)
+        loss = -log_prob
+        
+        if mask is not None:
+            loss = loss.masked_fill(~mask, 0.0)
+            # Avoid division by zero if mask sum is 0
+            return loss.sum() / (mask.sum() + 1e-8)
+        return loss.mean()
 
     def forward(
         self, mel_pred, mel_postnet_pred, mel_target,
@@ -29,7 +56,7 @@ class FastSpeechLoss(nn.Module):
         # Mel Spectrogram Loss (L1) — both the coarse decoder mel and the
         # post-net-refined mel are supervised against the target.
         mel_valid = mel_mask.unsqueeze(-1)
-        mel_denom = mel_mask.sum() * mel_target.size(-1)
+        mel_denom = mel_mask.sum() * mel_target.size(-1) + 1e-8
 
         def _masked_mel_l1(pred):
             l = self.l1_loss(pred, mel_target).masked_fill(~mel_valid, 0.0)
@@ -42,21 +69,15 @@ class FastSpeechLoss(nn.Module):
         # We rely purely on L1 for macro-structure and GAN for micro-texture.
         mel_loss = mel_l1_loss
 
-        # Duration Loss (Huber Loss in log-domain)
+        # Duration Loss (MDN NLL in log-domain)
         log_dur_target = torch.log(dur_target.float() + 1)
-        dur_loss = self.huber_loss(dur_pred, log_dur_target)
-        dur_loss = dur_loss.masked_fill(~src_mask, 0.0)
-        dur_loss = dur_loss.sum() / src_mask.sum()
+        dur_loss = self.mdn_loss(dur_pred, log_dur_target, src_mask)
 
-        # Pitch Loss (Huber)
-        pitch_loss = self.huber_loss(pitch_pred, pitch_target)
-        pitch_loss = pitch_loss.masked_fill(~src_mask, 0.0)
-        pitch_loss = pitch_loss.sum() / src_mask.sum()
+        # Pitch Loss (MDN NLL)
+        pitch_loss = self.mdn_loss(pitch_pred, pitch_target, src_mask)
 
-        # Energy Loss (Huber)
-        energy_loss = self.huber_loss(energy_pred, energy_target)
-        energy_loss = energy_loss.masked_fill(~src_mask, 0.0)
-        energy_loss = energy_loss.sum() / src_mask.sum()
+        # Energy Loss (MDN NLL)
+        energy_loss = self.mdn_loss(energy_pred, energy_target, src_mask)
 
         total_loss = mel_loss + dur_loss + pitch_loss + energy_loss
         return total_loss, mel_loss, dur_loss, pitch_loss, energy_loss
@@ -121,15 +142,26 @@ class AcousticTrainer:
             )
             
             g_adv_loss = torch.tensor(0.0, device=self.device)
+            fm_loss = torch.tensor(0.0, device=self.device)
             if self.discriminator is not None:
                 # Temporarily freeze discriminator to avoid computing gradients for its weights 
                 # during the Generator's backward pass, which would crash DDP and mathematically corrupt it.
                 for p in self.discriminator.parameters():
                     p.requires_grad = False
                     
-                d_fake_scores = self.discriminator(mel_refined)
+                d_fake_scores, fmaps_fake = self.discriminator(mel_refined, return_fmaps=True)
+                with torch.no_grad():
+                    _, fmaps_real = self.discriminator(mel_tgt, return_fmaps=True)
+                    
                 g_adv_loss = torch.mean((d_fake_scores - 1.0) ** 2)
-                total_loss = total_loss + g_adv_loss
+                
+                # Feature Matching Loss (L1 between intermediate representations)
+                fm_l = 0.0
+                for fm_f, fm_r in zip(fmaps_fake, fmaps_real):
+                    fm_l += torch.mean(torch.abs(fm_f - fm_r))
+                fm_loss = fm_l * 2.0  # Scale factor for FM loss
+                
+                total_loss = total_loss + g_adv_loss + fm_loss
                 
                 # Unfreeze discriminator for its own update step later
                 for p in self.discriminator.parameters():
@@ -171,6 +203,7 @@ class AcousticTrainer:
             "mel": mel_l.item(), "dur": dur_l.item(), 
             "pitch": pitch_l.item(), "energy": energy_l.item(),
             "g_adv": g_adv_loss.item() if self.discriminator is not None else 0.0,
+            "fm_loss": fm_loss.item() if self.discriminator is not None else 0.0,
             "d_loss": d_loss_val
         }
 
