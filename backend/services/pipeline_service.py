@@ -12,9 +12,8 @@ import logging
 from typing import Optional
 
 import numpy as np
-import torch
-import torchaudio
 import soundfile as sf
+import torch
 
 from ml.pipeline import PipelineConfig, PipelineError, TTSPipeline
 
@@ -41,6 +40,7 @@ def get_pipeline() -> TTSPipeline:
             vocoder_checkpoint=settings.VOCODER_CHECKPOINT,
             device=settings.DEVICE,
             sample_rate=settings.SAMPLE_RATE,
+            strict_our_g2p=settings.STRICT_OUR_G2P,
         )
         _pipeline = TTSPipeline(cfg)
     return _pipeline
@@ -55,7 +55,8 @@ def synthesize_response(text: str) -> dict:
     sample_rate = out["sample_rate"]
     duration_s = float(waveform.shape[0] / sample_rate)
 
-    # Encode WAV in memory.
+    # Encode WAV in memory. soundfile writes to a BytesIO directly;
+    # torchaudio 2.10's TorchCodec encoder cannot target an in-memory buffer.
     buf = io.BytesIO()
     sf.write(buf, waveform.numpy(), sample_rate, format="WAV", subtype="PCM_16")
     audio_b64 = base64.b64encode(buf.getvalue()).decode("ascii")

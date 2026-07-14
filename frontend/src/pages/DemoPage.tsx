@@ -15,6 +15,7 @@ import {
   DEMO_INPUT_PLACEHOLDER,
 } from "../content/copy";
 
+const MAX_TEXT_LENGTH = 1000;
 // Phase flow:
 //   idle -> g2p (G2P in flight) -> phonemes (animating)
 //        -> tts (TTS in flight) -> mel (rendering)
@@ -41,6 +42,8 @@ export function DemoPage() {
   const startedAtRef = useRef(0);
   const runIdRef = useRef(0);
   const pendingSynthRef = useRef<TTSResult | null>(null);
+
+  const tooLong = text.length > MAX_TEXT_LENGTH;
 
   const clearTimers = () => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -98,7 +101,7 @@ export function DemoPage() {
   }, [startPlayback]);
 
   const run = useCallback(() => {
-    if (!text.trim()) return;
+    if (!text.trim() || tooLong) return;
     clearTimers();
     synthRef.current?.stop();
     setPhase("g2p");
@@ -142,7 +145,7 @@ export function DemoPage() {
         console.error("TTS failed:", err);
         setPhase("done");
       });
-  }, [text]);
+  }, [text, tooLong]);
 
   const replay = () => {
     if (!synthResult) return;
@@ -204,13 +207,13 @@ export function DemoPage() {
           />
 
           <div className="translate-foot">
-            <span className="char-count">
-              {text.length.toString().padStart(3, "0")} · ⌘↵
+            <span className={"char-count" + (tooLong ? " over-limit" : "")}>
+              {text.length}/{MAX_TEXT_LENGTH} · ⌘↵
             </span>
             <button
               className="go-btn"
               onClick={run}
-              disabled={busy || !text.trim()}
+              disabled={busy || !text.trim() || tooLong}
             >
               {busy ? (
                 <>

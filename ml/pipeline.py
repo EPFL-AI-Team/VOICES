@@ -16,6 +16,7 @@ The audio is generated from our phoneme sequence.
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from abc import ABC, abstractmethod
@@ -63,6 +64,7 @@ class WordUnit:
 class G2POutput:
     phonemes_flat: list[str]
     units: list[WordUnit]
+    normalized_text: str
 
 
 # ---------------------------------------------------------------------------
@@ -108,12 +110,18 @@ class VocoderStage(ABC):
 
 
 class OurG2P(G2PStage):
-    """Our trained G2P. Runs per-word so each word's phonemes align with
-    CMUdict's per-word stress pattern."""
+    """Our trained G2P transformer (char-level grapheme -> stressless ARPAbet).
 
-    # Must match training config (train_g2p.py)
+    Phonemizes the whole sentence in one pass so the model can use context to
+    disambiguate heteronyms ("I read it" vs "I will read it"), then splits the
+    output back into per-word phoneme groups — the downstream StressAligner
+    needs them per word."""
+
+    # Must match the config best.pt was trained with. num_heads=8 — verified
+    # against predict_g2p.py and the G2P test scripts; train_g2p.py's current
+    # num_heads=4 is stale and degrades heteronyms (e.g. "I will read it").
     D_MODEL = 256
-    NUM_HEADS = 4
+    NUM_HEADS = 8
     NUM_LAYERS = 4
     D_FF = 1024
     MAX_SEQ_LENGTH = 512
@@ -177,6 +185,45 @@ class OurG2P(G2PStage):
         # Drop any stray space tokens — we add boundaries explicitly.
         return [p for p in phonemes if p != " "]
 
+    @torch.no_grad()
+    def _phonemize_sentence(self, words: list[str]) -> Optional[list[list[str]]]:
+        """
+        Phonemize the whole sentence in one pass so the model sees context —
+        this is what lets it disambiguate heteronyms. The model emits a space
+        token between words; split on it to recover per-word phoneme groups.
+        Returns None if the model's word count doesn't match the input, so the
+        caller can fall back to per-word G2P.
+        """
+        if not words:
+            return []
+        try:
+            src_ids = self.grapheme_tokenizer.encode(" ".join(words), max_length=None)
+        except ValueError:
+            return None  # too long for the tokenizer — caller falls back
+
+        src = torch.tensor([src_ids], dtype=torch.long, device=self.device)
+        src_mask = (src != self.grapheme_tokenizer.pad_id).unsqueeze(1).unsqueeze(1)
+        generated = self.model.generate(
+            src=src,
+            src_mask=src_mask,
+            max_length=self.MAX_SEQ_LENGTH,
+            sos_index=self.phoneme_tokenizer.bos_id,
+            eos_index=self.phoneme_tokenizer.eos_id,
+        )
+        gen_list = generated[0].tolist()
+        if self.phoneme_tokenizer.eos_id in gen_list:
+            gen_list = gen_list[: gen_list.index(self.phoneme_tokenizer.eos_id)]
+
+        # Split the flat phoneme stream on the model's word-separator space.
+        groups: list[list[str]] = [[]]
+        for ph in self.phoneme_tokenizer.decode(gen_list):
+            if ph == " ":
+                groups.append([])
+            else:
+                groups[-1].append(ph)
+        groups = [g for g in groups if g]
+        return groups if len(groups) == len(words) else None
+
     def run(self, text: str) -> G2POutput:
         # Normalize (e.g. expand numbers/abbreviations) THEN tokenize into
         # words+punct. Otherwise "5" would never reach the G2P as "five".
@@ -186,12 +233,22 @@ class OurG2P(G2PStage):
             normalized = text
 
         tokens = tokenize_words_and_punct(normalized)
+        words = [tok for tok, is_word in tokens if is_word]
+
+        # Phonemize the whole sentence at once for heteronym context; fall
+        # back to isolated per-word G2P only if the word counts don't line up.
+        word_phonemes = self._phonemize_sentence(words)
+        if word_phonemes is None:
+            logger.info("OurG2P: word-count mismatch — falling back to per-word G2P")
+            word_phonemes = [self._phonemize_word(w) for w in words]
+
         units: list[WordUnit] = []
         flat: list[str] = []
-
+        wi = 0
         for tok, is_word in tokens:
             if is_word:
-                phs = self._phonemize_word(tok)
+                phs = word_phonemes[wi]
+                wi += 1
                 units.append(WordUnit(text=tok, is_word=True, phonemes=phs))
                 if flat and flat[-1] not in (" ",) and phs:
                     flat.append(" ")
@@ -200,7 +257,14 @@ class OurG2P(G2PStage):
                 units.append(WordUnit(text=tok, is_word=False, phonemes=[tok]))
                 flat.append(tok)
 
-        return G2POutput(phonemes_flat=flat, units=units)
+        logger.info(
+            "OurG2P: %r -> normalized %r (%d words, %d phonemes)",
+            text[:80],
+            normalized[:80],
+            len(words),
+            len(flat),
+        )
+        return G2POutput(phonemes_flat=flat, units=units, normalized_text=normalized)
 
 
 # ---------------------------------------------------------------------------
@@ -210,30 +274,43 @@ class OurG2P(G2PStage):
 
 class _PhoneticG2PProxy:
     """
-    Drop-in replacement for NeMo's EnglishG2p callable.
-    NeMo invokes this per-word during tokenization; we return cached
-    stressed phonemes from our G2P. Cache miss falls back to NeMo's
-    original G2P so unexpected inputs don't crash the request.
+    Replacement for NeMo's EnglishG2p. Returns cached phonemes from OurG2P.
+    Strict mode (default) raises on cache miss — NeMo's G2P never runs.
     """
 
-    def __init__(self, fallback):
+    def __init__(self, fallback, strict: bool = True):
         self._cache: dict[str, list[str]] = {}
         self._fallback = fallback
-        self.fallback_hits = 0  # for diagnostics
+        self._strict = strict
+        self.hits = 0
+        self.misses = 0
 
     def set_word(self, word: str, phonemes: list[str]) -> None:
         self._cache[word.lower()] = phonemes
 
     def clear(self) -> None:
         self._cache.clear()
-        self.fallback_hits = 0
+        self.hits = 0
+        self.misses = 0
 
     def __call__(self, text):
         if isinstance(text, str):
             key = text.lower()
             if key in self._cache:
+                self.hits += 1
                 return list(self._cache[key])
-        self.fallback_hits += 1
+
+        self.misses += 1
+        sample = list(self._cache.keys())[:8]
+        msg = (
+            f"OurG2P did not produce phonemes for token {text!r}. "
+            f"Cache has {len(self._cache)} entries (sample: {sample}). "
+            f"Likely cause: our normalizer and NeMo's tokenizer disagree on word boundaries."
+        )
+        if self._strict:
+            logger.error(msg)
+            raise PipelineError(msg)
+        logger.warning("%s — falling back to NeMo G2P (NON-STRICT).", msg)
         return self._fallback(text)
 
 
@@ -245,6 +322,7 @@ class NeMoAcoustic(AcousticStage):
         our_g2p: OurG2P,
         stress_aligner: StressAligner,
         device: torch.device,
+        strict: bool = True,
     ):
         self.our_g2p = our_g2p
         self.aligner = stress_aligner
@@ -257,9 +335,9 @@ class NeMoAcoustic(AcousticStage):
                 "NeMo not installed. Run: pip install nemo_toolkit[tts]"
             ) from e
 
-        logger.info("Loading FastPitch (tts_en_fastpitch) on %s", device)
+        logger.info("Loading FastPitch (nvidia/tts_en_fastpitch) on %s", device)
         self.model = (
-            FastPitchModel.from_pretrained("tts_en_fastpitch").to(device).eval()
+            FastPitchModel.from_pretrained("nvidia/tts_en_fastpitch").to(device).eval()
         )
 
         tokenizer = getattr(self.model, "tokenizer", None) or getattr(
@@ -271,58 +349,79 @@ class NeMoAcoustic(AcousticStage):
                 "NeMo internals may have changed."
             )
         original_g2p = tokenizer.g2p
-        self.proxy = _PhoneticG2PProxy(fallback=original_g2p)
+        self.proxy = _PhoneticG2PProxy(fallback=original_g2p, strict=strict)
         tokenizer.g2p = self.proxy
-        logger.info("Injected our G2P into FastPitch tokenizer")
+        logger.info("Injected OurG2P into FastPitch tokenizer (strict=%s)", strict)
 
     @torch.no_grad()
     def run(self, text: str, g2p_output: G2POutput) -> torch.Tensor:
-        # Populate the proxy with per-word stressed phonemes from our G2P.
         self.proxy.clear()
         for unit in g2p_output.units:
             if unit.is_word and unit.phonemes:
                 stressed = self.aligner.align(unit.text, unit.phonemes)
                 self.proxy.set_word(unit.text, stressed)
 
+        logger.info(
+            "NeMoAcoustic: primed cache with %d words; feeding FastPitch our "
+            "normalized text with normalize=False",
+            len(self.proxy._cache),
+        )
+
         try:
-            tokens = self.model.parse(text, normalize=True)
+            # Use OUR normalized text and disable NeMo's normalizer so it
+            # can't produce tokens that OurG2P never saw.
+            tokens = self.model.parse(g2p_output.normalized_text, normalize=False)
+        except PipelineError:
+            raise
         except Exception as e:
-            # Safety net: if monkey-patch breaks at runtime, fall back to
-            # NeMo's default path so the demo doesn't die. Audio quality
-            # unchanged for the cached words, but no G2P involvement.
-            logger.exception("FastPitch.parse failed; check NeMo version")
+            logger.exception("FastPitch.parse failed")
             raise PipelineError(f"FastPitch.parse failed: {e}") from e
 
-        if self.proxy.fallback_hits:
-            logger.warning(
-                "%d words were not served by our G2P (cache miss); "
-                "NeMo's internal G2P was used for those.",
-                self.proxy.fallback_hits,
-            )
+        logger.info(
+            "FastPitch G2P proxy: %d hits, %d misses",
+            self.proxy.hits,
+            self.proxy.misses,
+        )
 
         mel = self.model.generate_spectrogram(tokens=tokens)
-        return mel  # (1, n_mels, T_frames)
+        return mel
 
 
 # ---------------------------------------------------------------------------
-# OurAcoustic: stub until we have a trained checkpoint
+# OurAcoustic: our trained FastSpeech-style model (stressless ARPAbet vocab)
 # ---------------------------------------------------------------------------
 
 
 class OurAcoustic(AcousticStage):
     """
-    Our FastSpeech-style acoustic model. Once trained:
-      1. drop the checkpoint at the configured path,
-      2. flip ACOUSTIC_BACKEND="ours",
-      3. restart the server.
+    Our FastSpeech-style acoustic model (MDN variance adapter + PostNet).
+
+    Trained on MFA phone alignments with a *stressless* ARPAbet vocab. Two
+    JSON sidecars sit next to the checkpoint: phoneme_vocab.json (pins the
+    phoneme->ID mapping) and stats.json (dB-scale mel mean/std of the
+    training set). The model emits *standardized* mels; the training stats
+    denormalize them back to the dB domain our HiFi-GAN was trained on —
+    feeding the raw standardized mel straight to the vocoder produces
+    gibberish.
     """
+
+    SIL = "sil"  # silence — punctuation maps to this
+    PAUSE = "sp"  # short pause — fallback for out-of-vocab tokens
+
+    # Frames of silence padded onto both mel edges so the vocoder ramps
+    # in/out cleanly (~93 ms @ 256 hop, 22.05 kHz). Training data carried no
+    # sentence-boundary silence, so without this the audio cuts off abruptly
+    # on the final phoneme.
+    EDGE_PAD_FRAMES = 8
 
     def __init__(
         self,
         checkpoint_path: Optional[Path],
-        phoneme_tokenizer: PhonemeTokenizer,
         device: torch.device,
-        stress_aligner: StressAligner,
+        speed_control: float = 1.15,
+        pitch_control: float = 1.0,
+        energy_control: float = 1.0,
+        mdn_temperature: float = 0.33,
     ):
         if checkpoint_path is None or not checkpoint_path.is_file():
             raise NotImplementedError(
@@ -330,144 +429,105 @@ class OurAcoustic(AcousticStage):
                     checkpoint_path
                 )
             )
-        from ml.models.acoustic_model.model import AcousticModel
-        import json
-
-        self.device = device
-        self.aligner = stress_aligner
-        
         vocab_path = checkpoint_path.parent / "phoneme_vocab.json"
-        if not vocab_path.exists():
-            raise FileNotFoundError(f"Acoustic phoneme vocab missing: {vocab_path}")
-        
-        with open(vocab_path, "r") as f:
-            vocab_dict = json.load(f)
-            
-        class SimpleTokenizer:
-            def __init__(self, token_map):
-                self.phoneme_to_token = token_map
-                self.vocab_size = len(token_map)
-                self.pad_id = token_map.get("<PAD>", 0)
-                
-            def encode(self, phonemes, max_length=None):
-                return [self.phoneme_to_token[p] for p in phonemes if p in self.phoneme_to_token]
+        if not vocab_path.is_file():
+            raise PipelineError(
+                f"OurAcoustic: phoneme_vocab.json not found next to the "
+                f"checkpoint ({vocab_path}). It pins the phoneme->ID mapping "
+                f"the model was trained with."
+            )
+        stats_path = checkpoint_path.parent / "stats.json"
+        if not stats_path.is_file():
+            raise PipelineError(
+                f"OurAcoustic: stats.json not found next to the checkpoint "
+                f"({stats_path}). It holds the dB-scale mel mean/std needed "
+                f"to denormalize the model output for the vocoder."
+            )
+        from ml.models.acoustic_model.model import AcousticModel
 
-        self.tokenizer = SimpleTokenizer(vocab_dict)
-        
+        with open(vocab_path, encoding="utf-8") as f:
+            self.vocab: dict[str, int] = json.load(f)
+        with open(stats_path, encoding="utf-8") as f:
+            stats = json.load(f)
+        self.mel_mean: float = stats["mel_mean"]
+        self.mel_std: float = stats["mel_std"]
+        self.device = device
+        self.speed_control = speed_control
+        self.pitch_control = pitch_control
+        self.energy_control = energy_control
+        self.mdn_temperature = mdn_temperature
         self.model = AcousticModel(
-            vocab_size=self.tokenizer.vocab_size, d_model=384, num_mels=80
+            vocab_size=len(self.vocab), d_model=384, num_mels=80
         )
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
-        
-        # Strip torch.compile prefix '_orig_mod.' if present in state dict
-        state_dict = ckpt["model_state"]
-        clean_state_dict = {}
-        for k, v in state_dict.items():
-            if k.startswith("_orig_mod."):
-                clean_state_dict[k[10:]] = v
-            else:
-                clean_state_dict[k] = v
-
-        self.model.load_state_dict(clean_state_dict)
+        # Checkpoints saved from a torch.compile()'d model carry an
+        # "_orig_mod." key prefix — strip it (no-op for uncompiled ckpts).
+        state = {
+            k.removeprefix("_orig_mod."): v for k, v in ckpt["model_state"].items()
+        }
+        self.model.load_state_dict(state)
         self.model.to(device).eval()
-        logger.info("Loaded OurAcoustic checkpoint from %s", checkpoint_path)
+        logger.info(
+            "Loaded OurAcoustic checkpoint from %s (vocab %d tokens, "
+            "mel stats mean=%.2f std=%.2f)",
+            checkpoint_path,
+            len(self.vocab),
+            self.mel_mean,
+            self.mel_std,
+        )
 
-        # Load normalization stats from same directory
-        self.stats = None
-        stats_path = checkpoint_path.parent / "stats.json"
-        if stats_path.exists():
-            try:
-                with open(stats_path, "r") as f:
-                    self.stats = json.load(f)
-                logger.info("Loaded acoustic normalization stats from %s", stats_path)
-            except Exception as e:
-                logger.error("Failed to load acoustic normalization stats: %s", e)
-        else:
-            logger.warning("No stats.json found next to acoustic checkpoint! Predictions will not be denormalized.")
+    def _to_token_ids(self, g2p_output: G2POutput) -> list[int]:
+        """
+        Map stressless phonemes to vocab IDs. Words become their phoneme
+        runs (stress digits stripped defensively — OurG2P is stressless);
+        punctuation becomes `sil`. No inter-word tokens: the training
+        pipeline stripped word-boundary `sp`, so its embedding never
+        converged and inserting it produces audible artifacts.
+        """
+        ids: list[int] = []
+        for unit in g2p_output.units:
+            if unit.is_word:
+                for ph in unit.phonemes:
+                    ph = ph.upper()
+                    if ph and ph[-1] in "012":
+                        ph = ph[:-1]
+                    if not ph or ph == " ":
+                        continue
+                    if ph in self.vocab:
+                        ids.append(self.vocab[ph])
+                    elif self.PAUSE in self.vocab:
+                        ids.append(self.vocab[self.PAUSE])
+            elif self.SIL in self.vocab:
+                ids.append(self.vocab[self.SIL])
+        return ids
 
     @torch.no_grad()
     def run(self, text: str, g2p_output: G2POutput) -> torch.Tensor:
-        # Reconstruct phoneme sequence from the G2P output units,
-        # mapping punctuation and pauses to 'sil' and 'sp' to match training.
-        flat_phonemes = []
-        for unit in g2p_output.units:
-            if unit.is_word:
-                if unit.phonemes:
-                    # Clean/capitalize phonemes to match vocab (e.g. g2p might output lowercase or different cases)
-                    cleaned_phonemes = [p.upper() for p in unit.phonemes]
-                    if flat_phonemes and flat_phonemes[-1] not in ("sp", "sil"):
-                        flat_phonemes.append("sp")
-                    flat_phonemes.extend(cleaned_phonemes)
-            else:
-                # Map punctuation to "sil", whitespace to "sp"
-                val = unit.text.strip()
-                if not val:
-                    if flat_phonemes and flat_phonemes[-1] != "sp":
-                        flat_phonemes.append("sp")
-                else:
-                    if flat_phonemes and flat_phonemes[-1] == "sp":
-                        flat_phonemes[-1] = "sil"
-                    elif not flat_phonemes or flat_phonemes[-1] != "sil":
-                        flat_phonemes.append("sil")
+        ids = self._to_token_ids(g2p_output)
+        if not ids:
+            raise PipelineError("OurAcoustic: no pronounceable phonemes in input.")
 
-        if not flat_phonemes:
-            flat_phonemes = ["sil"]
-
-        # Filter only to valid tokens inside the acoustic model's vocabulary
-        phonemes = [
-            p for p in flat_phonemes if p in self.tokenizer.phoneme_to_token
-        ]
-        ids = self.tokenizer.encode(phonemes, max_length=None)
         src = torch.tensor([ids], dtype=torch.long, device=self.device)
-        src_mask = (src != self.tokenizer.pad_id)
-        mel, *_ = self.model(src, src_mask=src_mask)
-        # Denormalize predictions
-        # NOTE: stats.json was corrupted because the dataset was re-normalized in place.
-        # It currently holds mean ~0 and std ~1 (N(0, 1) standard normal distribution).
-        # We need to map this directly to NeMo's expected log-mel scale which typically 
-        # has a mean of ~ -5.0 and std of ~ 2.5.
-        if self.stats is not None:
-            mel = (mel * 2.5) - 5.0
-
-        # COMPENSATE FOR PRE-EMPHASIS
-        # The dataset was generated using a pre-emphasis filter of 0.97. 
-        # Pre-emphasis heavily suppresses low frequencies (where the human pitch resides).
-        # NeMo's vocoder expects a NON-pre-emphasized Mel spectrogram.
-        # If we feed it the squashed low frequencies, it will synthesize loud, unvoiced whispering.
-        # We mathematically compute the exact logarithmic attenuation of the pre-emphasis filter 
-        # across the 80 Mel bins and subtract it to restore the true harmonic pitch!
-        pre_emphasis_compensation = torch.tensor([
-            -6.964308, -6.836606, -6.651919, -6.436648, -6.210883, -5.987004, -5.745842, -5.514795,
-            -5.310486, -5.105230, -4.912862, -4.727591, -4.558541, -4.383738, -4.235524, -4.075490,
-            -3.922606, -3.788835, -3.654856, -3.521317, -3.390945, -3.267175, -3.146302, -3.027565,
-            -2.913663, -2.804508, -2.696275, -2.589283, -2.485330, -2.384642, -2.283086, -2.186279,
-            -2.091235, -1.996601, -1.903124, -1.811323, -1.721542, -1.634001, -1.546566, -1.460818,
-            -1.375849, -1.292024, -1.210168, -1.128740, -1.048290, -0.969208, -0.890914, -0.813506,
-            -0.736855, -0.661436, -0.586985, -0.513268, -0.440688, -0.368567, -0.297521, -0.227641,
-            -0.158202, -0.089613, -0.022166,  0.044283,  0.109830,  0.174509,  0.238268,  0.300854,
-            0.362504,  0.423189,  0.482651,  0.541039,  0.598202,  0.654047,  0.708592,  0.761844,
-            0.813644,  0.863844,  0.912486,  0.959417,  1.004547,  1.047732,  1.088872,  1.127871
-        ], device=self.device)
-        mel = mel - pre_emphasis_compensation.unsqueeze(0).unsqueeze(0)
-
-        # COMPENSATE FOR FREQUENCY AXIS MISMATCH
-        # Our model was trained with PyTorch's default f_max=11025 Hz, 
-        # but NeMo's Vocoder expects f_max=8000 Hz.
-        # This mismatch stretches the human voice down in pitch, creating a 'raspy grandma' effect.
-        # We resample the frequency axis to correct this shift.
-        # The 8000 Hz point occurs at exactly Mel bin ~70.6 in our 11025 Hz scale.
-        # We crop the first 71 bins and interpolate them to fill 80 bins.
-        mel_cropped = mel[:, :, :71]
-        B, T, _ = mel_cropped.shape
-        mel_1d = mel_cropped.view(B * T, 1, 71)
-        import torch.nn.functional as F
-        mel_interp = F.interpolate(mel_1d, size=80, mode='linear', align_corners=True)
-        mel = mel_interp.view(B, T, 80)
-
-        # Clamp to prevent log-domain underflow (ln(1e-5) is ~ -11.51)
-        mel = torch.clamp(mel, min=-11.51)
-
-        # Our model outputs (B, T_frames, n_mels) — transpose to NeMo convention (B, n_mels, T_frames).
+        src_mask = torch.ones_like(src, dtype=torch.bool)
+        mel, *_ = self.model(
+            text_tokens=src,
+            src_mask=src_mask,
+            speed_control=self.speed_control,
+            pitch_control=self.pitch_control,
+            energy_control=self.energy_control,
+            mdn_temperature=self.mdn_temperature,
+        )
+        # Denormalize standardized -> dB domain using the training stats.
+        mel = mel * self.mel_std + self.mel_mean
+        # Silence-like padding at both edges (see EDGE_PAD_FRAMES).
+        pad = torch.full(
+            (mel.size(0), self.EDGE_PAD_FRAMES, mel.size(2)),
+            float(mel.min().item()),
+            dtype=mel.dtype,
+            device=mel.device,
+        )
+        mel = torch.cat([pad, mel, pad], dim=1)
+        # Our model outputs (B, T_frames, n_mels) — transpose to (B, n_mels, T).
         return mel.transpose(1, 2)
 
 
@@ -484,9 +544,9 @@ class NeMoVocoder(VocoderStage):
         except ImportError as e:
             raise PipelineError("NeMo not installed.") from e
 
-        logger.info("Loading HiFi-GAN (tts_en_hifigan) on %s", device)
+        logger.info("Loading HiFi-GAN (nvidia/tts_hifigan) on %s", device)
         self.model = (
-            HifiGanModel.from_pretrained("tts_en_hifigan").to(device).eval()
+            HifiGanModel.from_pretrained("nvidia/tts_hifigan").to(device).eval()
         )
 
     @torch.no_grad()
@@ -511,6 +571,8 @@ class OurVocoder(VocoderStage):
         self.model = Generator(n_mels=80)
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
         state = ckpt.get("generator") or ckpt.get("model_state") or ckpt
+        # Strip the torch.compile() "_orig_mod." prefix if present.
+        state = {k.removeprefix("_orig_mod."): v for k, v in state.items()}
         self.model.load_state_dict(state)
         self.model.remove_weight_norm()
         self.model.to(device).eval()
@@ -519,6 +581,19 @@ class OurVocoder(VocoderStage):
     @torch.no_grad()
     def run(self, mel: torch.Tensor) -> torch.Tensor:
         audio = self.model(mel).squeeze().cpu()
+        # 30 ms cosine fade-in/out smooths any residual boundary click from
+        # the silence padding OurAcoustic adds at the mel edges.
+        fade_samples = int(0.030 * 22050)
+        if audio.numel() >= 2 * fade_samples:
+            ramp = 0.5 - 0.5 * torch.cos(torch.linspace(0, torch.pi, fade_samples))
+            audio = audio.clone()
+            audio[:fade_samples] *= ramp
+            audio[-fade_samples:] *= ramp.flip(0)
+        # Peak-normalize for consistent output loudness (matches the
+        # synth_phonemes_test reference).
+        peak = audio.abs().max()
+        if peak > 0:
+            audio = audio / peak
         return audio
 
 
@@ -536,6 +611,14 @@ class PipelineConfig:
     vocoder_checkpoint: Optional[Path] = None
     device: str = "auto"
     sample_rate: int = 22050
+    strict_our_g2p: bool = True
+    # OurAcoustic prosody controls (MDN variance adapter). speed_control=1.15
+    # compensates the duration predictor's systematic under-prediction —
+    # picked by A/B listening tests against 1.0 and 1.3.
+    speed_control: float = 1.15
+    pitch_control: float = 1.0
+    energy_control: float = 1.0
+    mdn_temperature: float = 0.33
 
 
 class TTSPipeline:
@@ -546,30 +629,57 @@ class TTSPipeline:
         self.device = resolve_device(config.device)
         self.sample_rate = config.sample_rate
 
+        logger.info("=" * 60)
+        logger.info("TTS pipeline starting")
+        logger.info("  device:           %s", self.device)
+        logger.info("  sample_rate:      %d", self.sample_rate)
+        logger.info("  G2P:              OURS (%s)", config.g2p_checkpoint)
+        logger.info(
+            "  acoustic backend: %s%s",
+            config.acoustic_backend.upper(),
+            (
+                f" ({config.acoustic_checkpoint})"
+                if config.acoustic_backend == "ours"
+                else " (pretrained NVIDIA FastPitch; OurG2P injected)"
+            ),
+        )
+        logger.info(
+            "  vocoder backend:  %s%s",
+            config.vocoder_backend.upper(),
+            (
+                f" ({config.vocoder_checkpoint})"
+                if config.vocoder_backend == "ours"
+                else " (pretrained NVIDIA HiFi-GAN)"
+            ),
+        )
+        logger.info("  strict_our_g2p:   %s", config.strict_our_g2p)
+        logger.info("=" * 60)
+
         # 1. G2P
         self.g2p = OurG2P(config.g2p_checkpoint, self.device)
         self.stress_aligner = StressAligner()
 
         # 2. Acoustic
-        self.acoustic: AcousticStage
         if config.acoustic_backend == "nemo":
             self.acoustic = NeMoAcoustic(
                 our_g2p=self.g2p,
                 stress_aligner=self.stress_aligner,
                 device=self.device,
+                strict=config.strict_our_g2p,
             )
         elif config.acoustic_backend == "ours":
             self.acoustic = OurAcoustic(
                 config.acoustic_checkpoint,
-                self.g2p.phoneme_tokenizer,
                 self.device,
-                self.stress_aligner,
+                speed_control=config.speed_control,
+                pitch_control=config.pitch_control,
+                energy_control=config.energy_control,
+                mdn_temperature=config.mdn_temperature,
             )
         else:
             raise ValueError(f"Unknown acoustic_backend: {config.acoustic_backend!r}")
 
         # 3. Vocoder
-        self.vocoder: VocoderStage
         if config.vocoder_backend == "nemo":
             self.vocoder = NeMoVocoder(self.device)
         elif config.vocoder_backend == "ours":
@@ -584,9 +694,17 @@ class TTSPipeline:
         Returns: dict with `phonemes` (list[str]), `mel` (Tensor n_mels x T),
         `audio` (Tensor T_audio,), `sample_rate` (int).
         """
+        logger.info("synthesize: text=%r (%d chars)", text[:80], len(text))
         g2p_out = self.g2p.run(text)
         mel = self.acoustic.run(text, g2p_out)
         audio = self.vocoder.run(mel)
+        logger.info(
+            "synthesize done: %d phonemes, mel shape=%s, audio=%d samples (%.2fs)",
+            len(g2p_out.phonemes_flat),
+            tuple(mel.shape),
+            audio.shape[0],
+            audio.shape[0] / self.sample_rate,
+        )
 
         return {
             "phonemes": g2p_out.phonemes_flat,

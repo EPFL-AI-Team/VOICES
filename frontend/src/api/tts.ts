@@ -2,4 +2,4 @@
 // webspeech runs in-browser, backend hits POST /api/tts.
 
 // export { synthesize } from "./tts.webspeech";
-export { synthesize } from "./tts.backend";
+export { fetchSynthesis, makeSynth } from "./tts.backend";

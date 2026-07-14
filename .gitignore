@@ -30,3 +30,6 @@ frontend/build/
 .env.local
 
 cache-*.arrow
+
+.vercel
+cloudflared.deb
