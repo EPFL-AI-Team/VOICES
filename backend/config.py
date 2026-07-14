@@ -29,7 +29,7 @@ class Settings(BaseSettings):
         REPO_ROOT / "ml" / "models" / "acoustic_model" / "checkpoints" / "best.pt"
     )
     VOCODER_CHECKPOINT: Optional[Path] = (
-        REPO_ROOT / "ml" / "models" / "hifigan" / "checkpoints" / "step_0080000.pt"
+        REPO_ROOT / "ml" / "models" / "hifigan" / "checkpoints" / "best.pt"
     )
 
     # Audio config — fixed to NeMo LJSpeech defaults so swapping backends
