@@ -59,6 +59,26 @@ def load_g2p(ckpt_path: Path, device: torch.device):
     return g2p, g_tok, p_tok
 
 
+def _patch_to_scalar_variance(model: "AcousticModel") -> None:
+    """Convert MDN variance predictors to a single-scalar head in-place so
+    pre-MDN checkpoints (linear_layer shape (1, d_model)) can load into the
+    current model code. Also overrides _sample_from_mdn to return the raw
+    scalar prediction instead of mixture-sampling."""
+    import types
+    import torch.nn as nn
+
+    va = model.variance_adapter
+    for predictor in (va.duration_predictor, va.pitch_predictor, va.energy_predictor):
+        d = predictor.linear_layer.in_features
+        predictor.linear_layer = nn.Linear(d, 1)
+        predictor.num_mixtures = 1
+
+    def scalar_sample(self, mdn_out, temperature: float = 1.0):
+        return mdn_out.squeeze(-1)
+
+    va._sample_from_mdn = types.MethodType(scalar_sample, va)
+
+
 def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
     """Loads the Acoustic Model (FastSpeech2-like)."""
     model = AcousticModel(
@@ -69,7 +89,7 @@ def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
 
     print(f"Loading Acoustic Model from: {ckpt_path}")
     checkpoint = torch.load(ckpt_path, map_location=device, weights_only=True)
-    
+
     # Strip torch.compile prefix '_orig_mod.' if present
     state_dict = checkpoint["model_state"]
     clean_state_dict = {}
@@ -79,16 +99,32 @@ def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
         else:
             clean_state_dict[k] = v
 
+    # Auto-dispatch on the variance predictor head size: MDN checkpoints have
+    # linear_layer shape (num_mixtures*3, d_model); pre-MDN scalar checkpoints
+    # have shape (1, d_model). The current model code is MDN, so patch down to
+    # scalar when the checkpoint is pre-MDN.
+    dur_w = clean_state_dict.get("variance_adapter.duration_predictor.linear_layer.weight")
+    if dur_w is not None and dur_w.shape[0] == 1:
+        print("  -> Detected pre-MDN scalar variance predictor; patching model.")
+        _patch_to_scalar_variance(model)
+
     model.load_state_dict(clean_state_dict)
     model.to(device)
     model.eval()
 
-    stats_path = ckpt_path.parent / "stats.json"
+    # Prefer new_stats.json (real dB-scale mean/std). The old stats.json was
+    # corrupted by an in-place re-normalization and holds ~N(0,1) values, which
+    # would denorm to a near no-op and leave the mel out of the dB range the
+    # HiFi-GAN was trained on.
+    stats_path = ckpt_path.parent / "new_stats.json"
+    if not stats_path.exists():
+        stats_path = ckpt_path.parent / "stats.json"
     stats = None
     if stats_path.exists():
         with open(stats_path, "r") as f:
             stats = json.load(f)
-            
+        print(f"Loaded acoustic stats from: {stats_path}")
+
     return model, stats
 
 
@@ -117,7 +153,15 @@ def load_vocoder(ckpt_path: Path, device: torch.device):
 def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
     """Runs G2P to convert text string to raw ARPAbet phoneme list, preserving punctuation."""
     import re
-    
+
+    # Normalize first (number expansion, abbreviations, etc.) so "5" -> "five"
+    # actually reaches the G2P. Mirrors pipeline.py:OurG2P.run behavior.
+    try:
+        from ml.text_processing.normalizer import TextNormalizer
+        text = TextNormalizer(lang="en", lowercase=True).normalize(text)
+    except Exception:
+        pass
+
     src_ids = g_tok.encode(text, max_length=None)
     src = torch.tensor([src_ids], dtype=torch.long, device=device)
     src_mask = (src != g_tok.pad_id).unsqueeze(1).unsqueeze(1)
@@ -160,7 +204,7 @@ def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
             if ph_idx < len(ph_words):
                 out_phonemes.extend(ph_words[ph_idx])
                 ph_idx += 1
-                
+
     return out_phonemes
 
 
@@ -172,7 +216,7 @@ def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
         phone_up = phone.upper()
         # Clean G2P stress digits (e.g. AH0 -> AH, ER1 -> ER)
         phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
-        
+
         # Ignore literal spaces between words, as humans don't pause between every word
         if phone_clean == " ":
             continue
@@ -211,8 +255,7 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
     src_mask = torch.ones_like(text_tokens, dtype=torch.bool, device=device)
     
     # 3. Acoustic Model Forward Pass
-    # In inference, we do not pass target_durations, target_pitch, or target_energy
-    # Let FastSpeech2's variance adapter predict them!
+    # MDN variance adapter accepts native speed/pitch/energy/temperature controls.
     mel_pred, mel_coarse_pred, dur_pred, pitch_pred, energy_pred = acoustic(
         text_tokens=text_tokens,
         src_mask=src_mask,
@@ -223,7 +266,7 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         speed_control=speed_control,
         pitch_control=pitch_control,
         energy_control=energy_control,
-        mdn_temperature=temperature
+        mdn_temperature=temperature,
     )
     
     # Bridge the acoustic (standardized) -> vocoder (dB) mel domains:
@@ -243,17 +286,42 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
     audio_coarse = None
     
     if vocoder is not None:
-        # Transpose mels from (1, T_mel, 80) to (1, 80, T_mel)
-        mel_for_vocoder_ref = mel_pred.transpose(1, 2)
-        mel_for_vocoder_coarse = mel_coarse_pred.transpose(1, 2)
-        
-        audio_refined = vocoder(mel_for_vocoder_ref).squeeze(0).cpu()
-        audio_coarse = vocoder(mel_for_vocoder_coarse).squeeze(0).cpu()
-            
+        # Pad the mel with a few "silence-like" frames at both ends so the
+        # vocoder has room to ramp in/out cleanly. The acoustic model never
+        # saw sentence-boundary silence (no sil/sp at edges in our G2P output)
+        # so without this the audio cuts off mid-phoneme on the final K-burst.
+        pad_frames = 8  # ~93 ms @ 256 hop, 22.05 kHz
+        mel_min = float(mel_pred.min().item())  # use the model's own floor
+        pad_block = torch.full(
+            (mel_pred.size(0), pad_frames, mel_pred.size(2)),
+            mel_min, dtype=mel_pred.dtype, device=mel_pred.device,
+        )
+        mel_for_vocoder_ref = torch.cat([pad_block, mel_pred, pad_block], dim=1).transpose(1, 2)
+        mel_for_vocoder_coarse = torch.cat([pad_block, mel_coarse_pred, pad_block], dim=1).transpose(1, 2)
+
+        audio_refined = vocoder(mel_for_vocoder_ref).squeeze().cpu()
+        audio_coarse = vocoder(mel_for_vocoder_coarse).squeeze().cpu()
+
+        # Apply a 30 ms cosine fade-in/out so any residual boundary click
+        # from the mel-pad transition is smoothed.
+        fade_samples = int(0.030 * 22050)
+
+        def fade(aud):
+            if aud.numel() < 2 * fade_samples:
+                return aud
+            ramp = 0.5 - 0.5 * torch.cos(torch.linspace(0, torch.pi, fade_samples))
+            aud = aud.clone()
+            aud[:fade_samples] *= ramp
+            aud[-fade_samples:] *= ramp.flip(0)
+            return aud
+
+        audio_refined = fade(audio_refined)
+        audio_coarse = fade(audio_coarse)
+
         # Peak normalize audio for safe volume levels
         peak_ref = audio_refined.abs().max()
         if peak_ref > 0: audio_refined = audio_refined / peak_ref
-        
+
         peak_coarse = audio_coarse.abs().max()
         if peak_coarse > 0: audio_coarse = audio_coarse / peak_coarse
 
@@ -288,10 +356,13 @@ def main():
     p.add_argument("--acoustic_ckpt", type=str, 
                    default="ml/models/acoustic_model/checkpoints_acoustic/best.pt",
                    help="Path to Acoustic model checkpoint")
-    p.add_argument("--vocab_path", type=str, 
+    p.add_argument("--vocab_path", type=str,
                    default="ml/models/acoustic_model/checkpoints_acoustic/phoneme_vocab.json",
                    help="Path to phoneme_vocab.json")
-    
+    p.add_argument("--vocoder_ckpt", type=str,
+                   default="ml/models/hifigan/checkpoints/best.pt",
+                   help="Path to HiFi-GAN checkpoint")
+
 
     p.add_argument("--out_dir", type=str, default="synthesized_output",
                    help="Directory to save generated outputs")
@@ -339,8 +410,8 @@ def main():
     g2p, g_tok, p_tok = load_g2p(g2p_path, device)
     acoustic, acoustic_stats = load_acoustic(acoustic_path, len(vocab), device)
 
-    # Load custom Vocoder from hardcoded path
-    vocoder_path = Path("ml/models/hifigan/checkpoints/best.pt")
+    # Load custom Vocoder
+    vocoder_path = Path(args.vocoder_ckpt)
     vocoder = None
     if vocoder_path.exists():
         vocoder = load_vocoder(vocoder_path, device)
