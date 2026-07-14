@@ -66,7 +66,7 @@ def main():
     train_dataset = PrecomputedAcousticDataset(data_root / "train", cache=cache_dataset)
     val_dataset = PrecomputedAcousticDataset(data_root / "valid", cache=cache_dataset)
     
-    ckpt_dir = Path(__file__).parent / "checkpoints_acoustic"
+    ckpt_dir = Path(__file__).parent / "checkpoints"
     stats_path = ckpt_dir / "stats.json"
     
     stats = None
@@ -264,7 +264,7 @@ def main():
         optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-4)
         d_optimizer = torch.optim.AdamW(discriminator.parameters(), lr=1e-4, betas=(0.9, 0.98), eps=1e-9, weight_decay=1e-4)
 
-    ckpt_dir = Path(__file__).parent / "checkpoints_acoustic"
+    ckpt_dir = Path(__file__).parent / "checkpoints"
 
     # Add a OneCycleLR scheduler for warmup and cosine decay
     import math

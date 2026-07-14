@@ -9,8 +9,8 @@ This script runs the full inference pipeline:
 
 Usage:
   python synthesize.py --text "Deep learning speech synthesis is amazing." \
-                       --acoustic_ckpt ml/models/acoustic_model/checkpoints_acoustic/best.pt \
-                       --vocab_path ml/models/acoustic_model/checkpoints_acoustic/phoneme_vocab.json \
+                       --acoustic_ckpt ml/models/acoustic_model/checkpoints/best.pt \
+                       --vocab_path ml/models/acoustic_model/checkpoints/phoneme_vocab.json \
                        --vocoder_ckpt ml/models/hifigan/checkpoints/best.pt
 """
 
@@ -354,10 +354,10 @@ def main():
                    default="ml/models/G2Ptransformer/checkpoints/best.pt",
                    help="Path to G2P model checkpoint")
     p.add_argument("--acoustic_ckpt", type=str, 
-                   default="ml/models/acoustic_model/checkpoints_acoustic/best.pt",
+                   default="ml/models/acoustic_model/checkpoints/best.pt",
                    help="Path to Acoustic model checkpoint")
     p.add_argument("--vocab_path", type=str,
-                   default="ml/models/acoustic_model/checkpoints_acoustic/phoneme_vocab.json",
+                   default="ml/models/acoustic_model/checkpoints/phoneme_vocab.json",
                    help="Path to phoneme_vocab.json")
     p.add_argument("--vocoder_ckpt", type=str,
                    default="ml/models/hifigan/checkpoints/best.pt",
@@ -369,7 +369,7 @@ def main():
     p.add_argument("--device", type=str, 
                    default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu",
                    help="Computation device")
-    p.add_argument("--speed", type=float, default=1.0, help="Speed control multiplier (e.g. 0.8 is slower)")
+    p.add_argument("--speed", type=float, default=1.15, help="Speed control multiplier (e.g. 0.8 is slower). Default 1.15 compensates the duration predictor's systematic under-prediction.")
     p.add_argument("--pitch", type=float, default=1.0, help="Pitch control multiplier")
     p.add_argument("--energy", type=float, default=1.0, help="Energy control multiplier")
     p.add_argument("--temperature", type=float, default=0.33, help="MDN Sampling temperature (lower = more stable/average pacing)")
@@ -384,7 +384,7 @@ def main():
     if not vocab_path.exists():
         print(f"\n[Error]: Vocabulary file not found at: {vocab_path}")
         print("Please copy phoneme_vocab.json from the cluster using:")
-        print("scp msiminsz@izar.epfl.ch:/scratch/izar/msiminsz/voices_data/processed/phoneme_vocab.json ml/models/acoustic_model/checkpoints_acoustic/")
+        print("scp msiminsz@izar.epfl.ch:/scratch/izar/msiminsz/voices_data/processed/phoneme_vocab.json ml/models/acoustic_model/checkpoints/")
         sys.exit(1)
         
     with open(vocab_path, "r", encoding="utf-8") as f:
