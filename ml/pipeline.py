@@ -465,6 +465,13 @@ class OurAcoustic(AcousticStage):
         state = {
             k.removeprefix("_orig_mod."): v for k, v in ckpt["model_state"].items()
         }
+        # Pre-MDN checkpoints have scalar variance heads (out_features=1)
+        # instead of the MDN's num_mixtures*3. Patch the heads down so the
+        # checkpoint loads; _sample_from_mdn then returns the raw scalar.
+        dur_w = state.get("variance_adapter.duration_predictor.linear_layer.weight")
+        if dur_w is not None and dur_w.shape[0] == 1:
+            self._patch_to_scalar_variance(self.model)
+            logger.info("OurAcoustic: pre-MDN checkpoint detected, scalar variance heads patched in.")
         self.model.load_state_dict(state)
         self.model.to(device).eval()
         logger.info(
@@ -475,6 +482,29 @@ class OurAcoustic(AcousticStage):
             self.mel_mean,
             self.mel_std,
         )
+
+    @staticmethod
+    def _patch_to_scalar_variance(model) -> None:
+        """Swap the MDN variance heads for single-scalar heads in place so
+        pre-MDN checkpoints (linear_layer shape (1, d_model)) can load."""
+        import types
+
+        import torch.nn as nn
+
+        va = model.variance_adapter
+        for predictor in (
+            va.duration_predictor,
+            va.pitch_predictor,
+            va.energy_predictor,
+        ):
+            d = predictor.linear_layer.in_features
+            predictor.linear_layer = nn.Linear(d, 1)
+            predictor.num_mixtures = 1
+
+        def scalar_sample(self, mdn_out, temperature: float = 1.0):
+            return mdn_out.squeeze(-1)
+
+        va._sample_from_mdn = types.MethodType(scalar_sample, va)
 
     def _to_token_ids(self, g2p_output: G2POutput) -> list[int]:
         """
