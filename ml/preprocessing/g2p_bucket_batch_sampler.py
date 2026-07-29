@@ -14,13 +14,10 @@ class BucketBatchSampler(Sampler):
         self.lengths = [len(entry["char"]) for entry in self.dataset.data]
 
     def __iter__(self):
-        # Create a list of all indices
         indices = list(range(len(self.dataset)))
         
-        # Shuffle globally first
         random.shuffle(indices)
         
-        # Break into megabatches
         megabatches = [
             indices[i : i + self.megabatch_size] 
             for i in range(0, len(indices), self.megabatch_size)
@@ -28,17 +25,14 @@ class BucketBatchSampler(Sampler):
         
         batches = []
         for mb in megabatches:
-            # Sort the megabatch by sequence length
             mb.sort(key=lambda idx: self.lengths[idx])
             
-            # Split the sorted megabatch into actual training batches
             for i in range(0, len(mb), self.batch_size):
                 batches.append(mb[i : i + self.batch_size])
                 
-        # Shuffle the final batches so epoch progress isn't tied to sequence length
+        # Shuffle batches so epoch progress isn't ordered by length.
         random.shuffle(batches)
         return iter(batches)
 
     def __len__(self):
-        # Round up on the number of batches
         return (len(self.dataset) + self.batch_size - 1) // self.batch_size

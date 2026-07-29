@@ -2,19 +2,10 @@ import json
 
 
 class PhonemeTokenizer:
-    """
-    A phoneme-level tokenizer for ARPAbet without stress markers.
-
-    Mirrors the structure of TextTokenizer but operates on lists of phoneme
-    strings (e.g. ["D", "IH", "F", "EY", "M", "Z"]) rather than raw text,
-    because LibriG2P already gives us phonemes pre-split.
-
-    Vocab: 4 special tokens + 39 ARPAbet phonemes = 43 tokens total.
-    """
+    """Stressless ARPAbet tokenizer. 4 specials plus 39 phonemes; pad_id is 0."""
 
     # ARPAbet without stress digits (0, 1, 2 dropped)
     ARPABET = [
-        # Vowels and diphthongs
         "AA",
         "AE",
         "AH",
@@ -30,7 +21,6 @@ class PhonemeTokenizer:
         "OY",
         "UH",
         "UW",
-        # Consonants
         "B",
         "CH",
         "D",
@@ -79,21 +69,10 @@ class PhonemeTokenizer:
         return len(self.vocab)
 
     def encode(self, phonemes: list[str], max_length: int | None = None) -> list[int]:
-        """
-        Encodes a list of ARPAbet phonemes into integer IDs, wrapped in <bos>/<eos>.
-
-        Args:
-            phonemes: List of phoneme strings (e.g. ["HH", "AH", "L", "OW"]).
-            max_length: If set, pad to this length, or raise ValueError if exceeded.
-                        If None, return unpadded (use this + dynamic collate padding).
-
-        Returns:
-            A list of integer IDs.
-        """
+        """Phonemes to IDs, wrapped in <bos>/<eos>. Raises if over max_length."""
         tokens = [self.bos_id]
         for p in phonemes:
-            # Strip a single trailing stress digit if present (ARPAbet stress
-            # is always one char: 0/1/2).
+            # Strip a trailing stress digit; ARPAbet stress is one char.
             p_up = p.upper()
             p_clean = p_up[:-1] if p_up and p_up[-1] in "012" else p_up
             tokens.append(self.phoneme_to_token.get(p_clean, self.unk_id))
@@ -110,11 +89,7 @@ class PhonemeTokenizer:
         return tokens
 
     def decode(self, tokens: list[int]) -> list[str]:
-        """
-        Decodes integer IDs back into a list of phoneme strings.
-        Structural tokens (<pad>, <bos>, <eos>) are dropped; unknown IDs fall back to "<unk>".
-        Returns a list (not a joined string) because phonemes are multi-character.
-        """
+        """IDs back to phoneme strings."""
         decoded = []
         for t in tokens:
             tid = int(t)
@@ -124,11 +99,7 @@ class PhonemeTokenizer:
         return decoded
 
     def save(self, path: str) -> None:
-        """
-        Save vocab to JSON. Pair this file with every checkpoint so the model
-        can be reloaded with the exact tokenizer it was trained with, even if
-        the hardcoded ARPABET list is changed in the future.
-        """
+        """Write the vocab to JSON."""
         with open(path, "w") as f:
             json.dump({"vocab": self.vocab}, f)
 

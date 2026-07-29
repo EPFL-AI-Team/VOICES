@@ -28,7 +28,6 @@ def main():
         waveform = waveform.mean(dim=0, keepdim=True)
     if sr != 22050:
         waveform = torchaudio.functional.resample(waveform, sr, 22050)
-    # Peak-normalize to match what the dataloader does
     peak = waveform.abs().max()
     if peak > 0:
         waveform = waveform / peak

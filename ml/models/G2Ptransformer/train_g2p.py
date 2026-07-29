@@ -20,34 +20,19 @@ from text_processing.phoneme_tokenizer import PhonemeTokenizer
 
 def main():
 
-    """
-        Executes the main training pipeline for the G2P model.
+    """Train the G2P transformer on LibriG2P."""
 
-        Steps:
-            1. Configures training hyperparameters.
-            2. Detects the optimal hardware device (CUDA, MPS, or CPU).
-            3. Initializes the grapheme and phoneme-level tokenizers.
-            4. Loads the LibriG2P training and validation datasets.
-            5. Creates DataLoaders with a collate function for batch padding.
-            6. Instantiates the Transformer model and moves it to the target device.
-            7. Initializes the Adam optimizer.
-            8. Defines the checkpoint directory and starts the training loop.
-    """
 
-    # Hyperparameters and configuration
-
-    # Basic config
 
     physical_batch_size = 128
     accumulation_steps = 1
     
-    # Start with 100, then change learning rate, then do 50 more (150)
+    # 100 epochs, then drop the LR and run 50 more.
     epochs = 150
 
-    # Start at 3e-4, decrease by factor of 10 after 100 epochs
+    # 3e-4 for the first 100 epochs, then 3e-5.
     learning_rate = 3e-5
 
-    # Hyperparameters
 
     d_model = 256
     num_heads = 4
@@ -61,7 +46,6 @@ def main():
     print(f"Executing on device: {device}")
 
 
-    # Tokenizer and Dataset Initialization
     
     grapheme_tokenizer = TextTokenizer()
     phoneme_tokenizer = PhonemeTokenizer()
@@ -72,21 +56,19 @@ def main():
     # train_dataset.data = train_dataset.data.select(range(1000))
     # val_dataset.data = val_dataset.data.select(range(100))
 
-    # DataLoader Setup
     
-    # Both tokenizers use the same ID for padding, so we only need to grab it once.
+    # Both tokenizers share pad_id.
     pad_idx = grapheme_tokenizer.pad_id
     collate_fn = make_g2p_collate_fn(pad_idx)
 
 
 
-   # We use the bucket sampler to avoid excessive padding
+   # Bucket sampler keeps padding down.
     train_sampler = BucketBatchSampler(
         train_dataset, 
         batch_size=physical_batch_size, 
     )
 
-    # Add some hardware optimization arguments like num_workers and pin_memory 
     train_loader = DataLoader(
         train_dataset, 
         batch_sampler=train_sampler, 
@@ -96,7 +78,6 @@ def main():
         persistent_workers=True
     )
     
-    # Same here
     val_loader = DataLoader(
         val_dataset, 
         batch_size=physical_batch_size, 
@@ -107,7 +88,6 @@ def main():
         persistent_workers=True
     )
 
-    # Model and optimizer initialization
     
     src_vocab_size = len(grapheme_tokenizer.vocab)
     tgt_vocab_size = phoneme_tokenizer.vocab_size
@@ -128,7 +108,6 @@ def main():
         print(f"Utilizing {torch.cuda.device_count()} GPUs via DataParallel.")
         model = nn.DataParallel(model)
     
-    # We will use Adam as the optimizer
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
@@ -144,13 +123,11 @@ def main():
     )
 
 
-    # Resume from checkpoint if one exists
     start_epoch = 0
     last_ckpt = ckpt_dir / "best.pt"
     if last_ckpt.exists():
         print(f"Resuming from checkpoint: {last_ckpt}")
         ckpt = torch.load(last_ckpt, map_location=device)
-        # Unwrap DataParallel before loading state dict
         base_model = model.module if isinstance(model, nn.DataParallel) else model
         base_model.load_state_dict(ckpt["model_state"])
         optimizer.load_state_dict(ckpt["optimizer_state"])

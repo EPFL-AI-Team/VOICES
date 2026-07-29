@@ -13,13 +13,11 @@ def test_tokenizers():
     g_tok = TextTokenizer()
     p_tok = PhonemeTokenizer()
 
-    # Grapheme side
     text = "hello world"
     text_ids = g_tok.encode(text, max_length=20)
     assert g_tok.decode(text_ids) == text
     print(f"grapheme vocab size: {len(g_tok.vocab)}")
 
-    # Phoneme side
     phonemes = ["HH", "AH", "L", "OW", "W", "ER", "L", "D"]
     phn_ids = p_tok.encode(phonemes)
     assert p_tok.decode(phn_ids) == phonemes
@@ -32,7 +30,7 @@ def test_dataset_loading():
     g_tok = TextTokenizer()
     p_tok = PhonemeTokenizer()
 
-    # Use the smallest split first so first-time download is quick to verify
+    # Smallest split, so a first-time download stays quick.
     ds = LibriG2PDataset(
         g_tok, p_tok,
         split="valid",
@@ -65,7 +63,7 @@ def test_dataloader_batching(ds):
     print(f"src_batch: {tuple(src_batch.shape)}  dtype={src_batch.dtype}")
     print(f"tgt_batch: {tuple(tgt_batch.shape)}  dtype={tgt_batch.dtype}")
 
-    # Sanity: padding should exist (some rows in the batch will be shorter)
+    # Some rows are shorter, so padding must appear.
     src_pad_count = (src_batch == 0).sum().item()
     tgt_pad_count = (tgt_batch == 0).sum().item()
     print(f"pad tokens in batch: src={src_pad_count}, tgt={tgt_pad_count}")
