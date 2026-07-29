@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 """
-End-to-End TTS Synthesis Script.
-
-This script runs the full inference pipeline:
-1. Raw English text -> Phonemes (via G2P Transformer)
-2. Phonemes -> Mel-Spectrogram (via Acoustic Model)
-3. Mel-Spectrogram -> Waveform Audio (via HiFi-GAN Generator)
+End-to-end synthesis: text -> phonemes -> mel -> waveform.
 
 Usage:
   python synthesize.py --text "Deep learning speech synthesis is amazing." \
@@ -22,7 +17,6 @@ from pathlib import Path
 import torch
 import numpy as np
 
-# Set project root in python path
 project_root = Path(__file__).resolve().parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
@@ -35,7 +29,7 @@ from ml.models.hifigan.generator import Generator as HiFiGANGenerator
 
 
 def load_g2p(ckpt_path: Path, device: torch.device):
-    """Loads the G2P Transformer and its tokenizers."""
+    """G2P transformer plus its tokenizers."""
     g_tok = TextTokenizer()
     p_tok = PhonemeTokenizer()
 
@@ -60,10 +54,7 @@ def load_g2p(ckpt_path: Path, device: torch.device):
 
 
 def _patch_to_scalar_variance(model: "AcousticModel") -> None:
-    """Convert MDN variance predictors to a single-scalar head in-place so
-    pre-MDN checkpoints (linear_layer shape (1, d_model)) can load into the
-    current model code. Also overrides _sample_from_mdn to return the raw
-    scalar prediction instead of mixture-sampling."""
+    """In-place swap of MDN variance heads for scalar ones."""
     import types
     import torch.nn as nn
 
@@ -80,7 +71,7 @@ def _patch_to_scalar_variance(model: "AcousticModel") -> None:
 
 
 def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
-    """Loads the Acoustic Model (FastSpeech2-like)."""
+    """FastSpeech2-style acoustic model."""
     model = AcousticModel(
         vocab_size=vocab_size,
         d_model=384,
@@ -90,7 +81,7 @@ def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
     print(f"Loading Acoustic Model from: {ckpt_path}")
     checkpoint = torch.load(ckpt_path, map_location=device, weights_only=True)
 
-    # Strip torch.compile prefix '_orig_mod.' if present
+    # torch.compile()'d checkpoints carry an "_orig_mod." key prefix.
     state_dict = checkpoint["model_state"]
     clean_state_dict = {}
     for k, v in state_dict.items():
@@ -99,10 +90,7 @@ def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
         else:
             clean_state_dict[k] = v
 
-    # Auto-dispatch on the variance predictor head size: MDN checkpoints have
-    # linear_layer shape (num_mixtures*3, d_model); pre-MDN scalar checkpoints
-    # have shape (1, d_model). The current model code is MDN, so patch down to
-    # scalar when the checkpoint is pre-MDN.
+    # MDN heads are (num_mixtures*3, d_model), pre-MDN ones (1, d_model).
     dur_w = clean_state_dict.get("variance_adapter.duration_predictor.linear_layer.weight")
     if dur_w is not None and dur_w.shape[0] == 1:
         print("  -> Detected pre-MDN scalar variance predictor; patching model.")
@@ -112,10 +100,8 @@ def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
     model.to(device)
     model.eval()
 
-    # Prefer new_stats.json (real dB-scale mean/std). The old stats.json was
-    # corrupted by an in-place re-normalization and holds ~N(0,1) values, which
-    # would denorm to a near no-op and leave the mel out of the dB range the
-    # HiFi-GAN was trained on.
+    # new_stats.json holds the real dB-scale mean/std. Some older stats.json
+    # files hold ~N(0,1) values that denorm to a near no-op.
     stats_path = ckpt_path.parent / "new_stats.json"
     if not stats_path.exists():
         stats_path = ckpt_path.parent / "stats.json"
@@ -129,13 +115,13 @@ def load_acoustic(ckpt_path: Path, vocab_size: int, device: torch.device):
 
 
 def load_vocoder(ckpt_path: Path, device: torch.device):
-    """Loads the HiFi-GAN Vocoder Generator."""
+    """HiFi-GAN generator."""
     vocoder = HiFiGANGenerator(n_mels=80)
     
     print(f"Loading HiFi-GAN Vocoder from: {ckpt_path}")
     checkpoint = torch.load(ckpt_path, map_location=device, weights_only=True)
     
-    # Extract generator state dict (checkpoints usually wrap it under "generator")
+    # Checkpoints usually wrap the state dict under "generator".
     if "generator" in checkpoint:
         vocoder.load_state_dict(checkpoint["generator"])
     else:
@@ -151,11 +137,10 @@ def load_vocoder(ckpt_path: Path, device: torch.device):
 
 @torch.no_grad()
 def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
-    """Runs G2P to convert text string to raw ARPAbet phoneme list, preserving punctuation."""
+    """Text to ARPAbet phonemes, punctuation preserved."""
     import re
 
-    # Normalize first (number expansion, abbreviations, etc.) so "5" -> "five"
-    # actually reaches the G2P. Mirrors pipeline.py:OurG2P.run behavior.
+    # Normalize before tokenizing, else "5" never reaches G2P as "five".
     try:
         from ml.text_processing.normalizer import TextNormalizer
         text = TextNormalizer(lang="en", lowercase=True).normalize(text)
@@ -180,7 +165,7 @@ def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
 
     raw_phonemes = p_tok.decode(gen_list)
     
-    # Align punctuation from the original text into the generated phonemes
+    # Re-insert punctuation from the original text.
     text_tokens = re.findall(r"[\w']+|[.,!?;:-]", text)
     
     ph_words = []
@@ -209,53 +194,45 @@ def run_g2p(g2p, g_tok, p_tok, text: str, device: torch.device) -> list:
 
 
 def map_phonemes_to_vocab(phonemes: list, vocab: dict) -> torch.Tensor:
-    """Maps ARPAbet phoneme strings to acoustic model vocab IDs."""
+    """ARPAbet phonemes to acoustic vocab IDs."""
     ids = []
     
     for phone in phonemes:
         phone_up = phone.upper()
-        # Clean G2P stress digits (e.g. AH0 -> AH, ER1 -> ER)
+        # Strip stress digits: AH0 -> AH, ER1 -> ER.
         phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
 
-        # Ignore literal spaces between words, as humans don't pause between every word
+        # No pause between every word.
         if phone_clean == " ":
             continue
-            
-        # Handle punctuation mapping to pause/silence tokens
+
         if phone_clean in (".", ",", "?", "!", ";", "-"):
             phone_clean = "sil"
             
         if phone_clean in vocab:
             ids.append(vocab[phone_clean])
         else:
-            # Fallback to general silence/pause token
             if "sp" in vocab:
                 ids.append(vocab["sp"])
             elif "sil" in vocab:
                 ids.append(vocab["sil"])
             else:
-                # Fallback to pad/zero if absolutely nothing else exists
-                ids.append(0)
-                
-    # Wrap in batch dimension
+                ids.append(0)  # pad
+
     return torch.tensor([ids], dtype=torch.long)
 
 
 @torch.no_grad()
 def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device: torch.device, speed_control: float = 1.0, pitch_control: float = 1.0, energy_control: float = 1.0, temperature: float = 0.33):
-    """Main synthesis pipeline execution."""
+    """Full synthesis run."""
     print(f"\nProcessing text: \"{text}\"")
-    
-    # 1. G2P prediction
+
     phonemes = run_g2p(g2p, g_tok, p_tok, text, device)
     print(f"  -> Predicted Phonemes: {' '.join(phonemes)}")
-    
-    # 2. Phoneme to index mapping
+
     text_tokens = map_phonemes_to_vocab(phonemes, vocab).to(device)
     src_mask = torch.ones_like(text_tokens, dtype=torch.bool, device=device)
-    
-    # 3. Acoustic Model Forward Pass
-    # MDN variance adapter accepts native speed/pitch/energy/temperature controls.
+
     mel_pred, mel_coarse_pred, dur_pred, pitch_pred, energy_pred = acoustic(
         text_tokens=text_tokens,
         src_mask=src_mask,
@@ -269,8 +246,7 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         mdn_temperature=temperature,
     )
     
-    # Bridge the acoustic (standardized) -> vocoder (dB) mel domains:
-    # Denormalize using the global training statistics.
+    # Standardized -> dB, using the training stats.
     mel_mean = acoustic_stats["mel_mean"] if acoustic_stats else -20.7357
     mel_std = acoustic_stats["mel_std"] if acoustic_stats else 16.490
 
@@ -281,17 +257,14 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
     print(f"  -> Generated Coarse Mel shape: {mel_coarse_pred.shape}")
     print(f"  -> Predicted duration total frames: {mel_pred.size(1)}")
     
-    # 4. Vocoder Waveform Reconstruction
     audio_refined = None
     audio_coarse = None
     
     if vocoder is not None:
-        # Pad the mel with a few "silence-like" frames at both ends so the
-        # vocoder has room to ramp in/out cleanly. The acoustic model never
-        # saw sentence-boundary silence (no sil/sp at edges in our G2P output)
-        # so without this the audio cuts off mid-phoneme on the final K-burst.
+        # Training data has no sentence-boundary silence, so without an edge
+        # pad the audio cuts off on the final phoneme.
         pad_frames = 8  # ~93 ms @ 256 hop, 22.05 kHz
-        mel_min = float(mel_pred.min().item())  # use the model's own floor
+        mel_min = float(mel_pred.min().item())
         pad_block = torch.full(
             (mel_pred.size(0), pad_frames, mel_pred.size(2)),
             mel_min, dtype=mel_pred.dtype, device=mel_pred.device,
@@ -302,8 +275,7 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         audio_refined = vocoder(mel_for_vocoder_ref).squeeze().cpu()
         audio_coarse = vocoder(mel_for_vocoder_coarse).squeeze().cpu()
 
-        # Apply a 30 ms cosine fade-in/out so any residual boundary click
-        # from the mel-pad transition is smoothed.
+        # 30 ms cosine fade smooths the click from the mel-pad transition.
         fade_samples = int(0.030 * 22050)
 
         def fade(aud):
@@ -318,7 +290,7 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
         audio_refined = fade(audio_refined)
         audio_coarse = fade(audio_coarse)
 
-        # Peak normalize audio for safe volume levels
+        # Peak-normalize for consistent loudness.
         peak_ref = audio_refined.abs().max()
         if peak_ref > 0: audio_refined = audio_refined / peak_ref
 
@@ -329,9 +301,9 @@ def synthesize(text: str, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vo
 
 
 def save_mel_plot(mel: torch.Tensor, out_path: Path):
-    """Generates a beautiful spectrogram plot and saves it to disk."""
+    """Save a spectrogram plot."""
     import matplotlib
-    matplotlib.use('Agg')  # Non-interactive backend
+    matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     
     plt.figure(figsize=(10, 4))
@@ -379,7 +351,6 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load Vocabulary
     vocab_path = Path(args.vocab_path)
     if not vocab_path.exists():
         print(f"\n[Error]: Vocabulary file not found at: {vocab_path}")
@@ -391,7 +362,6 @@ def main():
         vocab = json.load(f)
     print(f"Loaded acoustic vocabulary of size: {len(vocab)}")
 
-    # 2. Load Models
     g2p_path = Path(args.g2p_ckpt)
     acoustic_path = Path(args.acoustic_ckpt)
     
@@ -406,11 +376,9 @@ def main():
     print("                TTS SYNTHESIS ENGINE LOAD SEQUENCE")
     print("=" * 65)
     
-    # Load G2P and Acoustic model
     g2p, g_tok, p_tok = load_g2p(g2p_path, device)
     acoustic, acoustic_stats = load_acoustic(acoustic_path, len(vocab), device)
 
-    # Load custom Vocoder
     vocoder_path = Path(args.vocoder_ckpt)
     vocoder = None
     if vocoder_path.exists():
@@ -421,23 +389,19 @@ def main():
     print("\nInitialization Complete. Engine ready on device:", device)
     print("=" * 65 + "\n")
 
-    # Define single or interactive loop execution
     if args.text:
-        # Single sentence mode
         text_input = args.text.strip()
         audio_ref, mel_ref, audio_coarse, mel_coarse = synthesize(
             text_input, g2p, g_tok, p_tok, acoustic, acoustic_stats, vocab, vocoder, device,
             speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy, temperature=args.temperature
         )
         
-        # Save mel plots and raw tensor data
         save_mel_plot(mel_ref, out_dir / "mel_spectrogram_refined.png")
         torch.save(mel_ref, out_dir / "mel_spectrogram_refined.pt")
-        
+
         save_mel_plot(mel_coarse, out_dir / "mel_spectrogram_coarse.png")
         torch.save(mel_coarse, out_dir / "mel_spectrogram_coarse.pt")
-        
-        # Save WAV audio
+
         if audio_ref is not None and audio_coarse is not None:
             import wave
             def save_wav(aud, path):
@@ -456,7 +420,6 @@ def main():
         print("\nSynthesis execution successful!")
         
     else:
-        # Interactive shell mode
         print("Starting interactive synthesis loop. Type 'exit' or 'quit' to close.")
         index = 1
         while True:
@@ -476,13 +439,11 @@ def main():
                     speed_control=args.speed, pitch_control=args.pitch, energy_control=args.energy, temperature=args.temperature
                 )
                 
-                # Save mel data and plot
                 save_mel_plot(mel_ref, out_dir / f"mel_refined_{index}.png")
                 torch.save(mel_ref, out_dir / f"mel_refined_{index}.pt")
                 save_mel_plot(mel_coarse, out_dir / f"mel_coarse_{index}.png")
                 torch.save(mel_coarse, out_dir / f"mel_coarse_{index}.pt")
-                
-                # Save WAV audio
+
                 if audio_ref is not None and audio_coarse is not None:
                     import wave
                     def save_wav(aud, path):
