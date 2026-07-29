@@ -358,11 +358,16 @@ class OurAcoustic(AcousticStage):
     # without it the audio cuts off on the final phoneme.
     EDGE_PAD_FRAMES = 8
 
+    # The duration predictor ends the last phoneme at full energy, so the mel
+    # steps straight to the pad floor and the final word clips. Ramp the last
+    # frame down over ~70 ms instead.
+    RELEASE_FRAMES = 6
+
     def __init__(
         self,
         checkpoint_path: Optional[Path],
         device: torch.device,
-        speed_control: float = 1.15,
+        speed_control: float = 1.05,
         pitch_control: float = 1.0,
         energy_control: float = 1.0,
         mdn_temperature: float = 0.33,
@@ -488,9 +493,16 @@ class OurAcoustic(AcousticStage):
         )
         # Standardized -> dB, using the training stats.
         mel = mel * self.mel_std + self.mel_mean
+        floor = float(mel.min().item())
+        if self.RELEASE_FRAMES > 0:
+            ramp = torch.linspace(
+                0.0, 1.0, self.RELEASE_FRAMES, dtype=mel.dtype, device=mel.device
+            ).view(1, -1, 1)
+            release = mel[:, -1:, :] * (1.0 - ramp) + floor * ramp
+            mel = torch.cat([mel, release], dim=1)
         pad = torch.full(
             (mel.size(0), self.EDGE_PAD_FRAMES, mel.size(2)),
-            float(mel.min().item()),
+            floor,
             dtype=mel.dtype,
             device=mel.device,
         )
@@ -568,9 +580,8 @@ class PipelineConfig:
     device: str = "auto"
     sample_rate: int = 22050
     strict_our_g2p: bool = True
-    # speed_control=1.15 compensates the duration predictor's systematic
-    # under-prediction. Picked by A/B listening against 1.0 and 1.3.
-    speed_control: float = 1.15
+    # Divides predicted durations, so lower is slower. Picked by A/B listening.
+    speed_control: float = 1.05
     pitch_control: float = 1.0
     energy_control: float = 1.0
     mdn_temperature: float = 0.33
