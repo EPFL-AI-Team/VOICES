@@ -14,7 +14,7 @@ from ml.text_processing.phoneme_tokenizer import PhonemeTokenizer
 from ml.preprocessing.g2p_data import LibriG2PDataset, make_g2p_collate_fn
 
 def levenshtein_distance(seq1: list[str], seq2: list[str]) -> int:
-    """Calculates the minimum edit distance between two sequences."""
+    """Minimum edit distance between two sequences."""
     m, n = len(seq1), len(seq2)
     dp = [[0] * (n + 1) for _ in range(m + 1)]
     
@@ -37,7 +37,7 @@ def levenshtein_distance(seq1: list[str], seq2: list[str]) -> int:
     return dp[m][n]
 
 def load_evaluation_setup(checkpoint_path: str, device: torch.device):
-    """Loads tokenizers, model architecture, weights, and the DataLoader."""
+    """Tokenizers, model, weights and the val DataLoader."""
     
     grapheme_tokenizer = TextTokenizer()
     phoneme_tokenizer = PhonemeTokenizer()
@@ -72,7 +72,7 @@ def load_evaluation_setup(checkpoint_path: str, device: torch.device):
 
 @torch.no_grad()
 def evaluate_metrics(model, val_loader, g_tok, p_tok, device):
-    """Generates phonemes autoregressively and calculates exact accuracy and PER."""
+    """Greedy decode, then report sequence accuracy and PER."""
     
     total_words = 0
     correct_words = 0
