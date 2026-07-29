@@ -341,7 +341,7 @@ def main():
     p.add_argument("--device", type=str, 
                    default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu",
                    help="Computation device")
-    p.add_argument("--speed", type=float, default=1.15, help="Speed control multiplier (e.g. 0.8 is slower). Default 1.15 compensates the duration predictor's systematic under-prediction.")
+    p.add_argument("--speed", type=float, default=1.05, help="Divides predicted durations, so lower is slower (0.8 is slower than 1.0).")
     p.add_argument("--pitch", type=float, default=1.0, help="Pitch control multiplier")
     p.add_argument("--energy", type=float, default=1.0, help="Energy control multiplier")
     p.add_argument("--temperature", type=float, default=0.33, help="MDN Sampling temperature (lower = more stable/average pacing)")
