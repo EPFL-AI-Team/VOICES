@@ -27,7 +27,6 @@ def main():
     LJSPEECH_DIR = DATA_ROOT / "LJSpeech-1.1"
     assert LJSPEECH_DIR.exists(), f"LJSpeech not found at {LJSPEECH_DIR}"
 
-    # Aggressively small for fast local iteration
     batch_size = 4
     segment_size = 8192
     learning_rate = 2e-4
@@ -42,7 +41,6 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
 
-    # Take only the first 200 LJSpeech entries for a fast smoke test
     audio_source = build_dataset(
         "ljspeech", LJSPEECH_DIR, target_sample_rate=sample_rate
     )

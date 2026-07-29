@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from typing import Optional
 
 from ..G2Ptransformer.blocks import EncoderLayer
@@ -13,11 +14,11 @@ class MelDecoder(nn.Module):
 
     def __init__(
         self,
-        d_model: int = 256,
-        num_heads: int = 4,
-        num_layers: int = 4,
-        d_ff: int = 1024,
-        dropout: float = 0.1,
+        d_model: int = 384,
+        num_heads: int = 2,
+        num_layers: int = 6,
+        d_ff: int = 1536,
+        dropout: float = 0.2,
         num_mels: int = 80,
         max_seq_length: int = 4000,
     ):
@@ -33,13 +34,50 @@ class MelDecoder(nn.Module):
     def forward(
         self, x: torch.Tensor, mel_mask: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        """
-        x shape: (batch_size, max_frame_length, d_model)
-        mel_mask: True = valid, False = padding.
-          Shape broadcastable to attention - (batch_size, num_heads, T, T)
-        """
+        """x is (B, T, d_model); mel_mask True = valid."""
         x = self.pe(x)
         for layer in self.layers:
             x = layer(x, mel_mask)
         x = self.final_norm(x)
         return self.linear_projection(x)
+
+
+class PostNet(nn.Module):
+    """Tacotron-2-style 5-layer conv post-net.
+
+    L1 alone over-smooths the mel; this predicts a residual that sharpens
+    formants and harmonics. Coarse and refined mels are both supervised.
+    """
+
+    def __init__(
+        self,
+        num_mels: int = 80,
+        channels: int = 512,
+        kernel_size: int = 5,
+        num_layers: int = 5,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        padding = (kernel_size - 1) // 2
+        self.dropout = dropout
+        self.convs = nn.ModuleList()
+        for i in range(num_layers):
+            in_ch = num_mels if i == 0 else channels
+            out_ch = num_mels if i == num_layers - 1 else channels
+            self.convs.append(
+                nn.Sequential(
+                    nn.Conv1d(in_ch, out_ch, kernel_size, padding=padding),
+                    nn.BatchNorm1d(out_ch),
+                )
+            )
+
+    def forward(self, mel: torch.Tensor) -> torch.Tensor:
+        """mel: (batch, time, num_mels) -> residual of the same shape."""
+        x = mel.transpose(1, 2)  # (B, num_mels, T) for Conv1d
+        last = len(self.convs) - 1
+        for i, conv in enumerate(self.convs):
+            x = conv(x)
+            if i != last:
+                x = torch.tanh(x)
+            x = F.dropout(x, self.dropout, self.training)
+        return x.transpose(1, 2)  # back to (B, T, num_mels)

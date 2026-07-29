@@ -1,12 +1,16 @@
 import torch
-import torchaudio
+import torchaudio.functional as F_audio
+import soundfile as sf
+import numpy as np
 import textgrid
 import json
 import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from tqdm import tqdm
 
-from audio_preprocessor import AudioPreprocessor 
+from ml.preprocessing.audio_preprocessor import AudioPreprocessor
+
 
 def average_by_duration(feature: torch.Tensor, durations: list) -> torch.Tensor:
     """Averages frame-level features into phoneme-level buckets."""
@@ -18,87 +22,57 @@ def average_by_duration(feature: torch.Tensor, durations: list) -> torch.Tensor:
         current_frame += d
     return torch.tensor(phoneme_level_feature, dtype=torch.float32)
 
+
 def build_or_load_vocab(vocab_path: Path) -> dict:
     """Loads an existing vocab or creates a new one with padding/silence defaults."""
     if vocab_path.exists():
         with open(vocab_path, 'r', encoding='utf-8') as f:
             return json.load(f)
-    return {"<PAD>": 0, "sp": 1, "sil": 2} # MFA often uses 'sp' or 'sil' for pauses
+    return {"<PAD>": 0, "sp": 1, "sil": 2}
 
-def preprocess_generic_dataset(
+
+# Shared across threads; holds no mutable state.
+_preprocessor: AudioPreprocessor | None = None
+
+def _get_preprocessor(target_sr: int) -> AudioPreprocessor:
+    global _preprocessor
+    if _preprocessor is None:
+        _preprocessor = AudioPreprocessor(sample_rate=target_sr, hop_length=256)
+    return _preprocessor
+
+
+def _process_single_file(
+    tg_path_str: str,
+    wav_path_str: str,
+    out_path_str: str,
     dataset_name: str,
-    audio_dir: str | Path, 
-    textgrid_dir: str | Path, 
-    output_dir: str | Path,
-    audio_ext: str = ".wav",
-    target_sr: int = 22050,
-    val_split: float = 0.05  
+    target_sr: int,
 ):
-    # Set a seed so the train/valid split is identical if the script is rerun
-    random.seed(42)
-    
-    audio_dir = Path(audio_dir)
-    textgrid_dir = Path(textgrid_dir)
-    base_output_dir = Path(output_dir) / dataset_name
-    
-    # Create train and valid subdirectories
-    train_dir = base_output_dir / "train"
-    valid_dir = base_output_dir / "valid"
-    train_dir.mkdir(parents=True, exist_ok=True)
-    valid_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Put the vocab at the root of the output directory
-    vocab_path = Path(output_dir) / "phoneme_vocab.json"
-    vocab = build_or_load_vocab(vocab_path)
-    
-    preprocessor = AudioPreprocessor(sample_rate=target_sr, hop_length=256)
-    
-    # Recursively find all TextGrids and shuffle them for random splitting
-    textgrid_files = list(textgrid_dir.rglob("*.TextGrid"))
-    random.shuffle(textgrid_files)
-    
-    # Calculate how many files should go to validation
-    num_val_files = int(len(textgrid_files) * val_split)
-    valid_files_set = set(textgrid_files[:num_val_files])
-    
-    for tg_path in tqdm(textgrid_files, desc=f"Processing {dataset_name}"):
-        file_id = tg_path.stem
-        
-        # We need to find the matching audio file. 
-        matching_audio = list(audio_dir.rglob(f"{file_id}{audio_ext}"))
-        if not matching_audio:
-            print(f"Warning: No audio found for {file_id}, skipping.")
-            continue
-            
-        wav_path = matching_audio[0]
-        speaker_name = wav_path.parent.name 
-        
-        # 1. Parse TextGrid
-        tg = textgrid.TextGrid.fromFile(str(tg_path))
+    """Preprocess one utterance. Returns None if the audio is missing."""
+    try:
+        preprocessor = _get_preprocessor(target_sr)
+
+        tg = textgrid.TextGrid.fromFile(tg_path_str)
         phone_tier = tg.tiers[1]
-        
-        phonemes, durations = [], []
+
+        phonemes_raw, durations = [], []
         for interval in phone_tier:
             phone = interval.mark if interval.mark != '' else 'sp'
             start_frame = int(interval.minTime * target_sr / 256)
             end_frame = int(interval.maxTime * target_sr / 256)
             durations.append(end_frame - start_frame)
-            
-            if phone not in vocab:
-                vocab[phone] = len(vocab)
-            phonemes.append(vocab[phone])
-            
-        # 2. Extract Audio Features
-        waveform, sr = torchaudio.load(str(wav_path))
+            phonemes_raw.append(phone)
+
+        audio_np, sr = sf.read(wav_path_str, dtype="float32")
+        waveform = torch.from_numpy(audio_np).unsqueeze(0)
         if sr != target_sr:
-            waveform = torchaudio.transforms.Resample(sr, target_sr)(waveform)
-            
+            waveform = F_audio.resample(waveform, sr, target_sr)
+
         features = preprocessor.process(waveform)
-        
-        # 3. Fix Length Mismatches
+
         total_duration = sum(durations)
         mel_frames = features["mel"].size(1)
-        
+
         if total_duration > mel_frames:
             padding = total_duration - mel_frames
             features["mel"] = torch.nn.functional.pad(features["mel"], (0, padding))
@@ -107,26 +81,141 @@ def preprocess_generic_dataset(
         elif total_duration < mel_frames:
             durations[-1] += (mel_frames - total_duration)
 
-        # 4. Average to Phoneme-Level
         phone_pitch = average_by_duration(features["pitch"], durations)
         phone_energy = average_by_duration(features["energy"], durations)
-        
-        # 5. Route to Train or Valid Folder
-        target_dir = valid_dir if tg_path in valid_files_set else train_dir
-        
-        torch.save({
-            "dataset_source": dataset_name,
-            "speaker_id": speaker_name, 
-            "text_tokens": torch.tensor(phonemes, dtype=torch.long),
-            "mel_target": features["mel"],
-            "target_durations": torch.tensor(durations, dtype=torch.long),
-            "target_pitch": phone_pitch,
-            "target_energy": phone_energy
-        }, target_dir / f"{file_id}.pt")
 
-    # Save the updated vocabulary so the acoustic model knows how many phonemes exist
+        speaker_name = Path(wav_path_str).parent.name
+        
+        # Truncate the waveform to align exactly with mel frames.
+        target_waveform = waveform.squeeze(0)[: mel_frames * 256]
+
+        return {
+            "phonemes_raw": phonemes_raw,
+            "durations": durations,
+            "mel": features["mel"],
+            "pitch": phone_pitch,
+            "energy": phone_energy,
+            "speaker_name": speaker_name,
+            "target_waveform": target_waveform,
+            "out_path": out_path_str,
+            "dataset_name": dataset_name,
+        }
+    except Exception as e:
+        print(f"Error processing {tg_path_str}: {e}")
+        return None
+
+
+def preprocess_generic_dataset(
+    dataset_name: str,
+    audio_dir: str | Path,
+    textgrid_dir: str | Path,
+    output_dir: str | Path,
+    audio_ext: str = ".wav",
+    target_sr: int = 22050,
+    val_split: float = 0.05,
+    num_workers: int = 8,
+):
+    random.seed(42)
+
+    audio_dir = Path(audio_dir)
+    textgrid_dir = Path(textgrid_dir)
+    base_output_dir = Path(output_dir) / dataset_name
+
+    train_dir = base_output_dir / "train"
+    valid_dir = base_output_dir / "valid"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    valid_dir.mkdir(parents=True, exist_ok=True)
+
+    vocab_path = Path(output_dir) / "phoneme_vocab.json"
+    vocab = build_or_load_vocab(vocab_path)
+
+    print("Scanning audio files...")
+    audio_lookup: dict[str, Path] = {f.stem: f for f in audio_dir.rglob(f"*{audio_ext}")}
+    print(f"Found {len(audio_lookup)} audio files.")
+
+    textgrid_files = list(textgrid_dir.rglob("*.TextGrid"))
+    random.shuffle(textgrid_files)
+
+    num_val_files = int(len(textgrid_files) * val_split)
+    valid_files_set = set(str(p) for p in textgrid_files[:num_val_files])
+
+    work_items = []
+    skipped_missing = 0
+    for tg_path in textgrid_files:
+        file_id = tg_path.stem
+        if file_id not in audio_lookup:
+            print(f"Warning: No audio found for {file_id}, skipping.")
+            skipped_missing += 1
+            continue
+        target_dir = valid_dir if str(tg_path) in valid_files_set else train_dir
+        out_path = str(target_dir / f"{file_id}.pt")
+        work_items.append((str(tg_path), str(audio_lookup[file_id]), out_path, dataset_name, target_sr))
+
+    print(f"Preprocessing {len(work_items)} files using {num_workers} threads...")
+
+    results_processed_count = 0
+    skipped_error = 0
+    
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        futures = {executor.submit(_process_single_file, *item): item for item in work_items}
+        
+        for future in tqdm(as_completed(futures), total=len(futures), desc=f"Processing {dataset_name}"):
+            result = future.result()
+            if result is None:
+                skipped_error += 1
+                del futures[future]
+                continue
+
+            phonemes_ids = []
+            for phone in result["phonemes_raw"]:
+                phone_up = phone.upper()
+                phone_clean = phone_up[:-1] if phone_up and phone_up[-1] in "012" else phone_up
+                if phone_clean not in vocab:
+                    vocab[phone_clean] = len(vocab)
+                phonemes_ids.append(vocab[phone_clean])
+
+            torch.save({
+                "dataset_source": result["dataset_name"],
+                "speaker_id": result["speaker_name"],
+                "text_tokens": torch.tensor(phonemes_ids, dtype=torch.long),
+                "mel_target": result["mel"],
+                "target_durations": torch.tensor(result["durations"], dtype=torch.long),
+                "target_pitch": result["pitch"],
+                "target_energy": result["energy"],
+                "target_waveform": result["target_waveform"],
+            }, result["out_path"])
+            
+            # Drop each future once consumed; it caches its result and holds the
+            # tensors in memory otherwise.
+            result.clear()
+            del result
+            
+            del futures[future]
+            
+            results_processed_count += 1
+
+    total_skipped = skipped_missing + skipped_error
+    print(f"Done. Saved {results_processed_count} files, skipped {total_skipped} total.")
+
     with open(vocab_path, 'w', encoding='utf-8') as f:
         json.dump(vocab, f, indent=4)
-        
-# Example Usage:
-# preprocess_generic_dataset("ljspeech", "path/wavs", "path/textgrids", "processed_data", ".wav")
+
+    print(f"Vocabulary saved to {vocab_path} ({len(vocab)} tokens).")
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dataset_name", type=str, required=True)
+    parser.add_argument("--audio_dir", type=str, required=True)
+    parser.add_argument("--textgrid_dir", type=str, required=True)
+    parser.add_argument("--output_dir", type=str, required=True)
+    parser.add_argument("--num_workers", type=int, default=8)
+    args = parser.parse_args()
+
+    preprocess_generic_dataset(
+        dataset_name=args.dataset_name,
+        audio_dir=args.audio_dir,
+        textgrid_dir=args.textgrid_dir,
+        output_dir=args.output_dir,
+        num_workers=args.num_workers
+    )

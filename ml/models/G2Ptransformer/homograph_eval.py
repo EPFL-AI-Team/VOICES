@@ -168,12 +168,12 @@ def run_evaluation():
         has_incorrect = test.incorrect in output_phonemes
 
         if has_expected and not has_incorrect:
-            status = "✅ PASS"
+            status = "PASS"
             passed += 1
         elif has_incorrect and not has_expected:
-            status = "❌ FAIL (Chose wrong context)"
+            status = "FAIL (chose wrong context)"
         elif has_expected and has_incorrect:
-            status = "⚠️  FAIL (Output contains both/confused)"
+            status = "FAIL (output contains both)"
         else:
             status = "❓ FAIL (Output contains neither)"
 

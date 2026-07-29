@@ -11,9 +11,8 @@ const TINT_FILTER =
   "brightness(0) saturate(100%) invert(13%) sepia(99%) saturate(7400%) " +
   "hue-rotate(5deg) brightness(105%) contrast(118%)";
 
+// Dimensions live in CSS (.nav-logo) so media queries can scale the logos.
 const LOGO_STYLE: CSSProperties = {
-  width: 120,
-  height: 44,
   objectFit: "contain",
   filter: TINT_FILTER,
   padding: 4,
@@ -24,8 +23,13 @@ export function Nav() {
   return (
     <nav className="nav">
       <div className="nav-left">
-        <img src={logoEpfl} alt="EPFL" style={LOGO_STYLE} />
-        <img src={logoAiTeam} alt="AI Team" style={LOGO_STYLE} />
+        <img src={logoEpfl} alt="EPFL" className="nav-logo" style={LOGO_STYLE} />
+        <img
+          src={logoAiTeam}
+          alt="AI Team"
+          className="nav-logo"
+          style={LOGO_STYLE}
+        />
       </div>
       <Link to="/" className="nav-mark" aria-label={`${SITE_NAME} home`}>
         <span className="sq"></span>

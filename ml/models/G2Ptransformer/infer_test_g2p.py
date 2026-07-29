@@ -19,7 +19,7 @@ from ml.text_processing.phoneme_tokenizer import PhonemeTokenizer
 
 
 def load_model(checkpoint_path: str, device: torch.device):
-    """Loads the model and tokenizers."""
+    """Model plus tokenizers."""
 
     g_tok = TextTokenizer()
     p_tok = PhonemeTokenizer()
@@ -45,7 +45,7 @@ def load_model(checkpoint_path: str, device: torch.device):
 
 @torch.no_grad()
 def predict(model, g_tok, p_tok, text: str, device: torch.device) -> str:
-    """Converts an English text string to its predicted phoneme sequence."""
+    """English text to predicted phonemes."""
 
     # Tokenize the input text
     src_ids = g_tok.encode(text, max_length=None)

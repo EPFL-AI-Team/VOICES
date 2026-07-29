@@ -22,3 +22,6 @@ pyworld
 pandas
 g2p_en
 nltk
+textgrid
+soundfile
+torchmetrics
