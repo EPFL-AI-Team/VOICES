@@ -67,16 +67,13 @@ class BaseTTSDataLoader(Dataset, ABC):
         if waveform.shape[0] > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
 
-        # resample if needed
         if sample_rate != self.target_sample_rate:
             waveform = self._get_resampler(sample_rate)(waveform)
 
-        # peak normalize to [-1, 1]
         peak = waveform.abs().max()
         if peak > 0:
             waveform = waveform / peak
 
-        # duration in seconds
         num_samples = waveform.shape[1]
         duration = num_samples / self.target_sample_rate
 
@@ -97,7 +94,6 @@ class BaseTTSDataLoader(Dataset, ABC):
         return result
 
 
-# The first model to be loaded, LJSpeechDataset
 class LJSpeechDataLoader(BaseTTSDataLoader):
 
     @property
@@ -229,9 +225,8 @@ class HiFiTTSDataLoader(BaseTTSDataLoader):
 
 
 #
-# REGISTRY OF CURRENT LOADED DATABASES
+# Registry. Comment out corpora you don't have locally.
 #
-# COMMENT OUT THE ONES THAT YOU DONT HAVE ON LOCAL PC
 
 REGISTRY = {
     "ljspeech": LJSpeechDataLoader,
@@ -244,11 +239,7 @@ REGISTRY = {
 def build_dataset(
     name: str, data_folder: str | Path, target_sample_rate: int = 22_050
 ) -> BaseTTSDataLoader:
-    """Build a dataset by name.
-
-    Usage:
-        dataset = build_dataset("ljspeech", "/path/to/LJSpeech-1.1")
-    """
+    """Build a registered dataset by name."""
     if name not in REGISTRY:
         available = list(REGISTRY.keys())
         raise ValueError(f"Unknown dataset '{name}'. Available: {available}")
@@ -256,7 +247,6 @@ def build_dataset(
     return REGISTRY[name](data_folder, target_sample_rate=target_sample_rate)
 
 
-# - TESTER -
 if __name__ == "__main__":
     data_root = Path(__file__).parent.parent / "data"
 

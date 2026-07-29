@@ -79,7 +79,6 @@ class StressAligner:
             except LookupError:
                 logger.info("Downloading nltk cmudict corpus...")
                 nltk.download("cmudict", quiet=True)
-            # cmudict.entries() returns (word, pron) pairs; later entries
             self._cmudict = {w.lower(): p for w, p in cmudict.entries()}
             logger.info("Loaded CMUdict (%d entries)", len(self._cmudict))
         except ImportError:
@@ -125,6 +124,6 @@ class StressAligner:
 
         stresses = [p[-1] for p in pron if p and p[-1].isdigit()]
         if len(stresses) != expected_vowels:
-            # G2P predicted a different pronunciation than CMUdict — bail
+            # G2P disagrees with CMUdict, so bail.
             return ["1"] * expected_vowels
         return stresses
