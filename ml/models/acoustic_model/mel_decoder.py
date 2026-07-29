@@ -34,11 +34,7 @@ class MelDecoder(nn.Module):
     def forward(
         self, x: torch.Tensor, mel_mask: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        """
-        x shape: (batch_size, max_frame_length, d_model)
-        mel_mask: True = valid, False = padding.
-          Shape broadcastable to attention - (batch_size, num_heads, T, T)
-        """
+        """x is (B, T, d_model); mel_mask True = valid."""
         x = self.pe(x)
         for layer in self.layers:
             x = layer(x, mel_mask)
@@ -47,13 +43,10 @@ class MelDecoder(nn.Module):
 
 
 class PostNet(nn.Module):
-    """Tacotron-2-style 5-layer convolutional post-net.
+    """Tacotron-2-style 5-layer conv post-net.
 
-    A non-autoregressive decoder trained on L1 alone produces over-smoothed
-    mels — the blurry spectrograms behind the metallic vocoder output. The
-    post-net predicts a *residual* added back to the coarse mel, sharpening
-    formants and harmonic detail. Both the coarse and the refined mel are
-    supervised during training.
+    L1 alone over-smooths the mel; this predicts a residual that sharpens
+    formants and harmonics. Coarse and refined mels are both supervised.
     """
 
     def __init__(

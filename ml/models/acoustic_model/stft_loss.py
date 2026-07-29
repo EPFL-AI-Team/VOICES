@@ -3,17 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 def stft(x, fft_size, hop_size, win_length, window):
-    """
-    Perform STFT and convert to magnitude spectrogram.
-    Args:
-        x (Tensor): Input signal (B, T).
-        fft_size (int): FFT size.
-        hop_size (int): Hop size.
-        win_length (int): Window length.
-        window (Tensor): Window function.
-    Returns:
-        Tensor: Magnitude spectrogram (B, #frames, fft_size // 2 + 1).
-    """
+    """Magnitude STFT."""
     x_stft = torch.stft(
         x,
         fft_size,
@@ -22,10 +12,8 @@ def stft(x, fft_size, hop_size, win_length, window):
         window,
         return_complex=True
     )
-    # Get magnitude
     real = x_stft.real
     imag = x_stft.imag
-    # Add epsilon for stability
     mag = torch.sqrt(torch.clamp(real ** 2 + imag ** 2, min=1e-7))
     return mag.transpose(1, 2)
 

@@ -5,11 +5,7 @@ from torch.nn.utils.parametrizations import weight_norm
 import torch.nn.functional as F
 
 class SingleScaleMelDiscriminator(nn.Module):
-    """
-    A 2D PatchGAN-style Discriminator for Mel-Spectrograms.
-    Evaluates local patches of the mel-spectrogram to determine realism,
-    forcing the acoustic model generator to output high-frequency details.
-    """
+    """Patch discriminator over one mel resolution."""
     def __init__(self):
         super().__init__()
         
@@ -26,14 +22,7 @@ class SingleScaleMelDiscriminator(nn.Module):
         self.lrelu = nn.LeakyReLU(0.1, inplace=True)
 
     def forward(self, x, return_fmaps=False):
-        """
-        Args:
-            x (torch.Tensor): Mel-spectrograms of shape (Batch, 1, Mels, Time)
-            return_fmaps (bool): If True, returns (validity_score, list_of_feature_maps)
-        Returns:
-            torch.Tensor or Tuple: Validity score map of shape (Batch, 1, Mels', Time')
-                                   and optionally the intermediate feature maps.
-        """
+        """Returns the score map and the intermediate feature maps."""
         fmaps = []
         for conv in self.convs:
             x = self.lrelu(conv(x))
@@ -47,11 +36,7 @@ class SingleScaleMelDiscriminator(nn.Module):
 
 
 class MultiScaleMelDiscriminator(nn.Module):
-    """
-    Evaluates the Mel-spectrogram at multiple resolutions (1x, 1/2x, 1/4x)
-    to mathematically enforce rigid, coarse structural integrity of the 
-    fundamental pitch bands, while allowing stochastic high-frequency noise.
-    """
+    """Runs the patch discriminator at several mel resolutions."""
     def __init__(self):
         super().__init__()
         self.discriminators = nn.ModuleList([
@@ -66,14 +51,8 @@ class MultiScaleMelDiscriminator(nn.Module):
         ])
 
     def forward(self, x, return_fmaps=False):
-        """
-        Args:
-            x (torch.Tensor): Mel-spectrograms of shape (Batch, Time, Mels)
-            return_fmaps (bool): If True, returns a list of scores and a list of fmaps
-        Returns:
-            Tuple or List: List of validity scores, and optionally list of feature maps for each scale
-        """
-        # Transpose to (Batch, Mels, Time) then add channel dim -> (Batch, 1, Mels, Time)
+        """Per-scale scores and feature maps."""
+        # -> (B, 1, mels, T).
         if x.dim() == 3:
             x = x.transpose(1, 2).unsqueeze(1)
 
@@ -82,7 +61,6 @@ class MultiScaleMelDiscriminator(nn.Module):
         
         for i, (disc, pool) in enumerate(zip(self.discriminators, self.poolings)):
             if i > 0:
-                # Apply pooling to the previous scale's input
                 x = pool(x)
                 
             if return_fmaps:

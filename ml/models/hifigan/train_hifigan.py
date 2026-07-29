@@ -37,11 +37,7 @@ from ml.models.hifigan.trainer import HiFiGANTrainer, unwrap_ddp
 
 @torch.no_grad()
 def dump_samples(trainer, audio_subset, indices, sample_rate, out_dir):
-    """Generate audio for a few fixed clips so training progress is audible.
-
-    Writes <out_dir>/sample_k.wav for each clip, and the ground-truth waveform
-    once under <samples>/ground_truth/ for A/B comparison. Rank 0 only.
-    """
+    """Write validation audio samples for listening checks."""
     out_dir.mkdir(parents=True, exist_ok=True)
     gt_dir = out_dir.parent / "ground_truth"
     gt_dir.mkdir(parents=True, exist_ok=True)
@@ -62,7 +58,7 @@ def dump_samples(trainer, audio_subset, indices, sample_rate, out_dir):
 
 
 def main():
-    # ----- Distributed setup (mirrors ml/models/acoustic_model/train.py) -----
+    # Distributed setup, mirrors acoustic_model/train.py.
     ddp = int(os.environ.get("RANK", -1)) != -1
     if ddp:
         dist.init_process_group(
@@ -78,8 +74,7 @@ def main():
         local_rank, rank, world_size = 0, 0, 1
     is_main = rank == 0
 
-    # Raw-audio root: the directory containing LJSpeech-1.1/. Overridable so SLURM
-    # can point at /scratch (mirrors the acoustic model's VOICES_DATA_ROOT).
+    # Directory containing LJSpeech-1.1/. Env override for SLURM.
     DATA_ROOT = Path(
         os.environ.get("VOICES_AUDIO_ROOT", project_root / "ml" / "data")
     )
@@ -90,7 +85,7 @@ def main():
         "hifi_tts": DATA_ROOT / "hi_fi_tts",
     }
 
-    # Training config. batch_size is PER GPU — effective batch = batch_size * world_size.
+    # batch_size is per GPU; effective batch = batch_size * world_size.
     batch_size = 16
     segment_size = 8192
     learning_rate = 2e-4
@@ -103,13 +98,12 @@ def main():
     save_archive_every = 20_000  # archival generator-only step_*.pt (~55 MB each)
     sched_every = 5000           # scheduler step cadence; reference uses per-epoch
     num_workers = 8
-    # Mel-recon loss weight. Our mels are dB-scale (AmplitudeToDB) ~= 4.3x the
-    # natural-log scale HiFi-GAN's reference lambda=45 was tuned for, so 45 here
-    # is effectively ~195: the generator over-optimizes mel and under-fights the
-    # discriminator, which then saturates (the stalled GAN of the 80k run).
+    # Mel loss weight. dB-scale mels are ~4.3x the natural-log scale that
+    # HiFi-GAN's reference lambda=45 assumes, so 45 here acts like ~195 and
+    # saturates the discriminator.
     mel_loss_weight = 10.0       # 45 / 4.3 -- matches reference's effective weight
 
-    # Mel/audio config (MUST match audio_preprocessor.py)
+    # Must match audio_preprocessor.py.
     sample_rate, n_mels, n_fft, hop_length, win_length = 22050, 80, 1024, 256, 1024
 
     if device.type == "cuda":
@@ -117,7 +111,6 @@ def main():
     if is_main:
         print(f"Device: {device} | DDP: {ddp} | world_size: {world_size}", flush=True)
 
-    # ----- Datasets -----
     audio_sources = []
     for name, folder in DATASETS.items():
         if not folder.exists():
@@ -171,7 +164,7 @@ def main():
             persistent_workers=num_workers > 0,
         )
 
-    # Validation + audio sample dumps run on rank 0 only.
+    # Rank 0 only.
     val_loader = None
     if is_main:
         val_loader = DataLoader(
@@ -180,7 +173,6 @@ def main():
             collate_fn=vocoder_collate_fn,
         )
 
-    # ----- Models -----
     generator = Generator(n_mels=n_mels).to(device)
     mpd = MultiPeriodDiscriminator().to(device)
     msd = MultiScaleDiscriminator().to(device)
@@ -208,7 +200,7 @@ def main():
         ckpt_dir=Path(__file__).parent / "checkpoints",
     )
 
-    # Resume from the latest checkpoint if one exists (all ranks load identically).
+    # All ranks resume identically.
     if (trainer.ckpt_dir / "last.pt").exists():
         trainer.load_checkpoint(trainer.ckpt_dir / "last.pt")
         if is_main:
@@ -264,7 +256,7 @@ def main():
                         f"step_{trainer.step:07d}.pt", generator_only=True
                     )
 
-            # Scheduler steps on every rank to keep the LR identical across ranks.
+            # Step on every rank to keep the LR in sync.
             if trainer.step % sched_every == 0:
                 sched_g.step()
                 sched_d.step()

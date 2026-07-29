@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 import inspect
 
-# Add the project root to sys.path to ensure absolute ml.* imports resolve correctly
+# Make ml.* importable.
 project_root = Path(__file__).parent.parent.parent.parent
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
@@ -21,7 +21,7 @@ from ml.models.hifigan.generator import Generator as HiFiGANGenerator
 from ml.preprocessing.acoustic_data import PrecomputedAcousticDataset, acoustic_collate_fn, DistributedBucketBatchSampler
 
 def main():
-    # Allow overriding data root via env var so SLURM can point at /scratch
+    # Env override so SLURM can point at /scratch.
     _data_root_env = os.environ.get("VOICES_DATA_ROOT")
     if _data_root_env:
         data_root = Path(_data_root_env)
@@ -36,7 +36,6 @@ def main():
     compile_model = True 
     cache_dataset = True  
 
-    # Detect DDP environment variables from torchrun or SLURM launcher
     ddp = int(os.environ.get("RANK", -1)) != -1
     if ddp:
         dist.init_process_group(backend="nccl" if torch.cuda.is_available() else "gloo")
@@ -59,7 +58,6 @@ def main():
         print(f"Device: {device} | DDP: {ddp} | World Size: {world_size}")
         print("=" * 60)
 
-    # Load precomputed datasets
     if is_main_process:
         print(f"Dataset root path: {data_root}")
         
@@ -119,7 +117,6 @@ def main():
         
     assert stats is not None, "Failed to broadcast or load stats!"
         
-    # Apply to datasets
     train_dataset.stats = stats
     val_dataset.stats = stats
     
@@ -185,7 +182,6 @@ def main():
     if is_main_process:
         print(f"Loaded vocabulary with {actual_vocab_size} unique phonemes/tokens.")
 
-    # Instantiate Model and wrap in parallel handlers
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
 
@@ -202,8 +198,8 @@ def main():
             if is_main_process:
                 print("Compiling model via torch.compile() for fused operations...")
             model = torch.compile(model)  # type: ignore
-            # We explicitly DO NOT compile the discriminator because torch.compile
-            # currently has a bug with weight_norm backward passes (missing meta kernel).
+            # Discriminator stays uncompiled: torch.compile lacks a meta kernel
+            # for the weight_norm backward pass.
         elif is_main_process:
             print("Warning: torch.compile() is not supported on this version of PyTorch.")
 
@@ -216,9 +212,7 @@ def main():
         model = nn.DataParallel(model)
         discriminator = nn.DataParallel(discriminator)
 
-    # ---------------------------------------------------------
-    # Differentiable Vocoder Pass-Through Initialization
-    # ---------------------------------------------------------
+    # Differentiable vocoder pass-through.
     vocoder_ckpt_path = data_root.parent / "ml" / "models" / "hifigan" / "checkpoints" / "best.pt"
     vocoder = None
     if vocoder_ckpt_path.exists():
@@ -245,7 +239,6 @@ def main():
         if is_main_process:
             print(f"WARNING: Vocoder checkpoint not found at {vocoder_ckpt_path}. Differentiable Pass-Through disabled.")
 
-    # Optimizer with fused CUDA kernel optimization
     fused_opt = False
     if device.type == "cuda":
         sig = inspect.signature(torch.optim.AdamW.__init__)
@@ -308,7 +301,6 @@ def main():
         trainer.best_val_loss = ckpt["val_loss"]
         start_epoch = ckpt["epoch"] + 1
 
-        # Load Discriminator if it exists in the checkpoint
         if "discriminator_state" in ckpt and "d_optimizer_state" in ckpt:
             base_d = discriminator.module if hasattr(discriminator, "module") else discriminator
             base_d.load_state_dict(ckpt["discriminator_state"])
@@ -316,7 +308,6 @@ def main():
         elif is_main_process:
             print("Warning: No discriminator state found in checkpoint. Starting GAN training from scratch.")
 
-    # Training loop
     try:
         trainer.train(
             train_loader, 
