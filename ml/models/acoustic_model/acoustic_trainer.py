@@ -13,17 +13,11 @@ class FastSpeechLoss(nn.Module):
         self.l1_loss = nn.L1Loss(reduction='none')
 
     def mdn_loss(self, mdn_out, target, mask=None):
-        """
-        Computes Negative Log-Likelihood for Mixture Density Network outputs.
-        mdn_out: (B, T, num_mixtures * 3)
-        target: (B, T)
-        mask: (B, T)
-        """
+        """Masked negative log-likelihood for a Gaussian mixture."""
         num_mixtures = mdn_out.size(-1) // 3
         pi_logits = mdn_out[..., :num_mixtures]
         mu = mdn_out[..., num_mixtures:2*num_mixtures]
         log_sigma = mdn_out[..., 2*num_mixtures:]
-        # Add epsilon for numerical stability
         sigma = torch.exp(log_sigma) + 1e-6
         
         normal_dist = torch.distributions.Normal(mu, sigma)
@@ -37,7 +31,6 @@ class FastSpeechLoss(nn.Module):
         
         if mask is not None:
             loss = loss.masked_fill(~mask, 0.0)
-            # Avoid division by zero if mask sum is 0
             return loss.sum() / (mask.sum() + 1e-8)
         return loss.mean()
 
@@ -54,8 +47,7 @@ class FastSpeechLoss(nn.Module):
         if mel_mask.dim() == 4:
             mel_mask = mel_mask.squeeze(1).squeeze(1)
 
-        # Mel Spectrogram Loss (L1) — both the coarse decoder mel and the
-        # post-net-refined mel are supervised against the target.
+        # L1 on both the coarse and post-net-refined mel.
         mel_valid = mel_mask.unsqueeze(-1)
         mel_denom = mel_mask.sum() * mel_target.size(-1) + 1e-8
 
@@ -65,9 +57,7 @@ class FastSpeechLoss(nn.Module):
 
         mel_l1_loss = _masked_mel_l1(mel_pred) + _masked_mel_l1(mel_postnet_pred)
 
-        # SSIM Loss is removed because it conflicts with the GAN's objective.
-        # SSIM penalizes pixel-imperfect high frequencies, while the GAN tries to generate them.
-        # We rely purely on L1 for macro-structure and GAN for micro-texture.
+        # No SSIM: it penalizes the high frequencies the GAN is trying to make.
         mel_loss = mel_l1_loss
 
         # Duration Loss (MDN NLL in log-domain)
@@ -151,8 +141,7 @@ class AcousticTrainer:
             g_adv_loss = torch.tensor(0.0, device=self.device)
             fm_loss = torch.tensor(0.0, device=self.device)
             if self.discriminator is not None and not self.disable_gan:
-                # Temporarily freeze discriminator to avoid computing gradients for its weights 
-                # during the Generator's backward pass, which would crash DDP and mathematically corrupt it.
+                # Freeze D during the G backward pass; otherwise DDP crashes.
                 for p in self.discriminator.parameters():
                     p.requires_grad = False
                     
@@ -173,19 +162,17 @@ class AcousticTrainer:
                 
                 total_loss = total_loss + g_adv_loss + fm_loss
                 
-                # Unfreeze discriminator for its own update step later
                 for p in self.discriminator.parameters():
                     p.requires_grad = True
                     
             stft_l = torch.tensor(0.0, device=self.device)
             if self.vocoder is not None and self.stft_loss is not None:
-                # Vocoder expects (B, 80, T), but mels might be (B, T, 80) depending on the model.
+                # Vocoder wants (B, 80, T).
                 mel_ref_v = mel_refined.transpose(1, 2) if mel_refined.size(-1) == 80 else mel_refined
                 
                 audio_pred = self.vocoder(mel_ref_v).squeeze(1)
                 
-                # We no longer synthesize audio_target from mel_tgt. 
-                # We use the true physical human waveform directly from the DataLoader.
+                # Real waveform from the DataLoader, not one synthesized from mel_tgt.
                 stft_l = self.stft_loss(audio_pred, audio_tgt)
                 total_loss = total_loss + stft_l
             
@@ -203,7 +190,7 @@ class AcousticTrainer:
         d_loss_val = 0.0
         if self.discriminator is not None and self.d_optimizer is not None and not self.disable_gan:
             with torch.amp.autocast(self.device.type):
-                # Detach generator output so gradients only flow to discriminator
+                # Detach so grads reach only the discriminator.
                 d_fake_scores_list = self.discriminator(mel_refined.detach())
                 d_real_scores_list = self.discriminator(mel_tgt)
                 
@@ -272,7 +259,7 @@ class AcousticTrainer:
                     
             total_loss += loss.item()
 
-        # Gather losses from all ranks if using DDP to log the true val loss
+        # Gather across ranks for the true val loss.
         if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):
             loss_tensor = torch.tensor(total_loss, device=self.device)
             count_tensor = torch.tensor(len(val_loader), device=self.device)
@@ -286,7 +273,6 @@ class AcousticTrainer:
         self._log(f"Starting training on {self.device} for {epochs - start_epoch} epochs...")
 
         for epoch in range(start_epoch, epochs):
-            # Sync sampler epochs for DDP random shuffling
             if hasattr(train_loader.sampler, "set_epoch"):
                 train_loader.sampler.set_epoch(epoch)
             elif hasattr(train_loader, "batch_sampler") and hasattr(train_loader.batch_sampler, "set_epoch"):
@@ -328,7 +314,6 @@ class AcousticTrainer:
                         postfix_dict["g_adv"] = f"{losses['g_adv']:.3f}"
                     progress_bar.set_postfix(**postfix_dict)
 
-            # Compute actual average train loss across all ranks
             if isinstance(self.model, torch.nn.parallel.DistributedDataParallel):
                 loss_tensor = torch.tensor(running_loss, device=self.device)
                 count_tensor = torch.tensor(len(train_loader), device=self.device)

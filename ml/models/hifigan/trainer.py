@@ -20,9 +20,7 @@ def unwrap_ddp(module):
 
 
 def no_sync_if_ddp(*modules):
-    """no_sync() context for any DDP-wrapped modules among `modules`; a no-op for
-    plain modules. Used to skip the redundant discriminator gradient all-reduce
-    during the generator backward — those grads are never applied by optim_g."""
+    """no_sync() context when the module is DDP-wrapped, else a no-op."""
     stack = contextlib.ExitStack()
     for m in modules:
         if hasattr(m, "no_sync"):
@@ -51,7 +49,6 @@ class HiFiGANTrainer:
         pre_emphasis=0.97,
         ckpt_dir=None,
     ):
-        # generator/mpd/msd may already be DistributedDataParallel-wrapped.
         self.generator = generator.to(device)
         self.mpd = mpd.to(device)
         self.msd = msd.to(device)
@@ -73,12 +70,10 @@ class HiFiGANTrainer:
 
         self.mel_loss_weight = mel_loss_weight
         self.fm_loss_weight = fm_loss_weight
-        # Pre-emphasis is applied before every mel computation so the mel of the
-        # generated audio lives in the same domain as mel_real (which the dataset
-        # also builds from the pre-emphasized waveform).
+        # Pre-emphasis before every mel so generated and real mels share a domain.
         self.pre_emphasis = pre_emphasis
 
-        # Mixed precision — enabled on CUDA only; a no-op on CPU/MPS.
+        # Mixed precision on CUDA only.
         self.amp_device = "cuda" if device.type == "cuda" else "cpu"
         self.use_amp = device.type == "cuda"
         self.scaler = torch.amp.GradScaler(self.amp_device, enabled=self.use_amp)
@@ -90,11 +85,7 @@ class HiFiGANTrainer:
         self.step = 0
 
     def _compute_mel(self, audio):
-        """Log-mel (dB) of the pre-emphasized audio — same domain as mel_real.
-
-        Always runs in fp32 (STFT is unstable in fp16), so it is safe to call on
-        autocast (fp16) generator output.
-        """
+        """Mel of a waveform, pre-emphasized to match the dataset's domain."""
         if audio.dim() == 3:
             audio = audio.squeeze(1)
         audio = apply_preemphasis(audio.float(), self.pre_emphasis)
@@ -108,13 +99,12 @@ class HiFiGANTrainer:
         mel_real = mel_real.to(self.device)
         audio_real = audio_real.to(self.device).unsqueeze(1)  # (B, 1, T)
 
-        # Generator output may exceed audio_real by 1 frame's worth of samples
-        # due to torchaudio's center=True framing; crop to match.
+        # Crop: center=True framing can leave one extra frame of samples.
         with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
             audio_fake = self.generator(mel_real)
         audio_fake = audio_fake[..., : audio_real.size(-1)].float()
 
-        # ----- Discriminator step -----
+        # Discriminator step.
         self.optim_d.zero_grad(set_to_none=True)
         with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
             y_df_r, y_df_g, _, _ = self.mpd(audio_real, audio_fake.detach())
@@ -125,15 +115,14 @@ class HiFiGANTrainer:
         self.scaler.scale(loss_d).backward()
         self.scaler.step(self.optim_d)
 
-        # ----- Generator step -----
+        # Generator step.
         self.optim_g.zero_grad(set_to_none=True)
-        # Mel loss in fp32; pre-emphasis applied so this matches mel_real's domain.
+        # Mel loss in fp32.
         mel_fake = self._compute_mel(audio_fake)
         min_len = min(mel_fake.size(-1), mel_real.size(-1))
         loss_mel_val = mel_loss(mel_real[..., :min_len], mel_fake[..., :min_len])
 
-        # Under DDP, skip the discriminator gradient all-reduce here: optim_g never
-        # applies those grads. The generator (not in no_sync) still syncs normally.
+        # Skip the D gradient all-reduce; optim_g never applies those grads.
         with no_sync_if_ddp(self.mpd, self.msd):
             with torch.amp.autocast(self.amp_device, enabled=self.use_amp):
                 y_df_r, y_df_g, fmap_f_r, fmap_f_g = self.mpd(audio_real, audio_fake)
@@ -184,10 +173,10 @@ class HiFiGANTrainer:
             return
         gen = unwrap_ddp(self.generator).state_dict()
         if generator_only:
-            # Archival / inference checkpoint — generator weights only (~55 MB).
+            # Inference checkpoint, generator only (~55 MB).
             torch.save({"step": self.step, "generator": gen}, self.ckpt_dir / name)
             return
-        # Full checkpoint — everything needed to resume training (~1 GB).
+        # Full checkpoint for resuming (~1 GB).
         torch.save(
             {
                 "step": self.step,
