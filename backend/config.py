@@ -9,14 +9,12 @@ REPO_ROOT = BACKEND_DIR.parent
 
 class Settings(BaseSettings):
     """
-    Backend configuration. Override via environment variables or a `.env`
-    file next to this module.
+    Backend configuration. Defaults run our own trained G2P + acoustic +
+    vocoder, with checkpoint paths resolved relative to the repo — so a fresh
+    clone with the checkpoint files in place works with no env config.
 
-    To switch to our own trained models, set:
-      ACOUSTIC_BACKEND=ours
-      ACOUSTIC_CHECKPOINT=/path/to/acoustic.pt
-      VOCODER_BACKEND=ours
-      VOCODER_CHECKPOINT=/path/to/vocoder.pt
+    Override via environment variables or a `.env` file in the repo root,
+    e.g. ACOUSTIC_BACKEND=nemo to fall back to NeMo's pretrained models.
     """
 
     # G2P
@@ -24,11 +22,15 @@ class Settings(BaseSettings):
         REPO_ROOT / "ml" / "models" / "G2Ptransformer" / "checkpoints" / "best.pt"
     )
 
-    # Stage backends.
-    ACOUSTIC_BACKEND: str = "nemo"  # "nemo" | "ours"
-    VOCODER_BACKEND: str = "nemo"  # "nemo" | "ours"
-    ACOUSTIC_CHECKPOINT: Optional[Path] = None
-    VOCODER_CHECKPOINT: Optional[Path] = None
+    # Stage backends — default to our own models.
+    ACOUSTIC_BACKEND: str = "ours"  # "ours" | "nemo"
+    VOCODER_BACKEND: str = "ours"  # "ours" | "nemo"
+    ACOUSTIC_CHECKPOINT: Optional[Path] = (
+        REPO_ROOT / "ml" / "models" / "acoustic_model" / "checkpoints" / "best.pt"
+    )
+    VOCODER_CHECKPOINT: Optional[Path] = (
+        REPO_ROOT / "ml" / "models" / "hifigan" / "checkpoints" / "step_0080000.pt"
+    )
 
     # Audio config — fixed to NeMo LJSpeech defaults so swapping backends
     # doesn't break the response contract.
@@ -44,6 +46,10 @@ class Settings(BaseSettings):
     # Load all models at server startup. Disable for faster dev startup
     # (but slower first request).
     EAGER_LOAD: bool = True
+
+    # Raise instead of falling back to NeMo's G2P if a word isn't in OurG2P's
+    # cache. Default on — set False only to debug normalizer mismatches.
+    STRICT_OUR_G2P: bool = True
 
     CORS_ORIGINS: list[str] = ["*"]
 
