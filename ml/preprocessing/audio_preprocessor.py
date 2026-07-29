@@ -6,10 +6,10 @@ import matplotlib.pyplot as plt
 
 
 class AudioPreprocessor:
-    """
-    Extracts mel-spectrograms, pitch (F0), and energy features from raw waveforms.
-    Does NOT trim silence — MFA alignments are computed against the un-trimmed
-        waveform, so trimming here would desync the durations.
+    """Extracts mel, pitch and energy from a waveform.
+
+    Does not trim silence: MFA alignments are computed against the untrimmed
+    waveform, so trimming desyncs the durations.
     """
 
     def __init__(
@@ -57,33 +57,22 @@ class AudioPreprocessor:
         )
 
     def process(self, waveform: torch.Tensor) -> dict:
-        """
-        Processes a raw audio waveform into aligned acoustic features.
-
-        Args:
-            waveform (torch.Tensor): Raw audio tensor of shape (1, T).
-
-        Returns:
-            dict: Contains 'mel' (n_mels, frames), 'energy' (frames,), and 'pitch' (frames,).
-        """
-        # Apply pre-emphasis filter to amplify high frequencies
+        """Returns mel, pitch and energy, frame-synchronized."""
         waveform_preemph = torch.cat(
             [waveform[:, :1], waveform[:, 1:] - self.pre_emphasis * waveform[:, :-1]],
             dim=1,
         )
 
-        # Mel-spectrogram generation
         mel_spec = self.amplitude_to_db(self.mel_spectrogram(waveform_preemph))
         mel_spec = mel_spec.squeeze(0)
         if self.mel_mean is not None:
             mel_spec = (mel_spec - self.mel_mean) / (self.mel_std + 1e-8)
         num_frames = mel_spec.size(1)
 
-        # Energy computation
         spec = self.spectrogram(waveform_preemph).squeeze(0)
         energy = torch.sqrt(spec.sum(dim=0))
 
-        # Pitch is extracted from the raw waveform; pre-emphasis distorts low-frequency content.
+        # Pitch comes off the raw waveform; pre-emphasis distorts the low end.
         wav_np = np.ascontiguousarray(
             waveform.squeeze(0).cpu().numpy().astype(np.float64)
         )
@@ -93,7 +82,7 @@ class AudioPreprocessor:
         f0 = pw.stonemask(wav_np, _f0, time_axis, self.sample_rate)
         pitch = torch.from_numpy(f0).float()
 
-        # 4. Strict frame synchronization
+        # Frame synchronization.
         pitch = self._enforce_length(pitch, num_frames)
         energy = self._enforce_length(energy, num_frames)
 
@@ -119,7 +108,7 @@ class AudioPreprocessor:
             )
             return torch.cat([tensor, padding])
 
-    # Plotting functions (readapted from https://docs.pytorch.org/audio/stable/tutorials/audio_feature_extractions_tutorial.html)
+    # Plotting adapted from the torchaudio feature-extraction tutorial.
     def plot_waveform(self, waveform, title=None, ax=None):
         waveform = waveform.numpy()
 

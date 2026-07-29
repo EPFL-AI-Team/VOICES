@@ -31,7 +31,7 @@ def build_or_load_vocab(vocab_path: Path) -> dict:
     return {"<PAD>": 0, "sp": 1, "sil": 2}
 
 
-# Shared preprocessor — safe across threads (no mutable state between calls)
+# Shared across threads; holds no mutable state.
 _preprocessor: AudioPreprocessor | None = None
 
 def _get_preprocessor(target_sr: int) -> AudioPreprocessor:
@@ -48,11 +48,7 @@ def _process_single_file(
     dataset_name: str,
     target_sr: int,
 ):
-    """
-    Worker function: processes one (TextGrid, audio) pair.
-    Uses threads — pyworld's C code and PyTorch's ATen ops both release the GIL,
-    so threads give real parallelism without any fork/spawn headaches.
-    """
+    """Preprocess one utterance. Returns None if the audio is missing."""
     try:
         preprocessor = _get_preprocessor(target_sr)
 
@@ -90,7 +86,7 @@ def _process_single_file(
 
         speaker_name = Path(wav_path_str).parent.name
         
-        # Extract 1D waveform and truncate mathematically to perfectly align with mel frames
+        # Truncate the waveform to align exactly with mel frames.
         target_waveform = waveform.squeeze(0)[: mel_frames * 256]
 
         return {
@@ -143,7 +139,6 @@ def preprocess_generic_dataset(
     num_val_files = int(len(textgrid_files) * val_split)
     valid_files_set = set(str(p) for p in textgrid_files[:num_val_files])
 
-    # Build work items, skipping files with no matching audio
     work_items = []
     skipped_missing = 0
     for tg_path in textgrid_files:
@@ -162,7 +157,6 @@ def preprocess_generic_dataset(
     skipped_error = 0
     
     with ThreadPoolExecutor(max_workers=num_workers) as executor:
-        # Using a dictionary to hold futures allows us to delete them as they complete
         futures = {executor.submit(_process_single_file, *item): item for item in work_items}
         
         for future in tqdm(as_completed(futures), total=len(futures), desc=f"Processing {dataset_name}"):
@@ -191,13 +185,11 @@ def preprocess_generic_dataset(
                 "target_waveform": result["target_waveform"],
             }, result["out_path"])
             
-            # CRITICAL OOM FIX:
-            # The future object caches the returned value in memory even after .result() is called.
-            # Emptying the dictionary physically frees the large tensors.
+            # Drop each future once consumed; it caches its result and holds the
+            # tensors in memory otherwise.
             result.clear()
             del result
             
-            # Remove the future from our tracking dict so it can be fully garbage collected
             del futures[future]
             
             results_processed_count += 1

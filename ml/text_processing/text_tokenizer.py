@@ -1,13 +1,5 @@
 class TextTokenizer:
-    """
-            A character-level tokenizer for mapping text sequences to integer IDs.
-        
-            Designed specifically for sequence-to-sequence tasks (like G2P) where 
-            character-level precision is required and silent truncation is detrimental.
-            Vocab includes lowercase English alphabet, standard punctuation, and 
-            structural tokens (<pad>, <unk>, <bos>, <eos>).
-
-    """
+    """Character-level tokenizer: 4 specials, punctuation, lowercase ASCII. pad_id is 0."""
     def __init__(self):
 
 
@@ -27,25 +19,12 @@ class TextTokenizer:
         self.bos_id = self.grapheme_to_token["<bos>"] 
         self.eos_id = self.grapheme_to_token["<eos>"] 
 
-        # We only exclude structural tokens from the final string
+        # Structural tokens are dropped from the decoded string.
         self.structural_ids = {self.pad_id, self.bos_id, self.eos_id}
 
     def encode(self, text : str, max_length : int) -> list[int]:
 
-        """
-            Encodes a string into a padded sequence of integer IDs.
-
-            Args:
-                text (str): The raw input string to encode.
-                max_length (int, optional): The target length for the padded sequence.
-
-            Returns:
-                list[int]: A sequence of integer IDs representing the text.
-
-            Raises:
-                ValueError: If the sequence length (including <bos> and <eos>) 
-                            exceeds `max_length`.
-        """
+        """Text to IDs, wrapped in <bos>/<eos>. Raises if over max_length."""
         tokens = [self.bos_id]
         for char in text.lower():
             tokens.append(self.grapheme_to_token.get(char, self.unk_id))
@@ -54,27 +33,17 @@ class TextTokenizer:
 
         if max_length is not None:
             if len(tokens) <= max_length:
-                # Add zeros (pad) until we reach max_length
                 padding_needed = max_length - len(tokens)
                 tokens.extend([self.pad_id] * padding_needed)
             else:
-                # Instead of truncateing, we will explicitly raise an error
+                # Raise rather than truncate.
                 raise ValueError(f"Input text exceeds maximum length of {max_length} characters.")
 
 
         return tokens
         
     def decode(self, tokens : list[int]) -> str:
-        """
-        Decodes a sequence of integer IDs back into a string.
-
-        Args:
-            tokens (list[int]): The sequence of integer IDs to decode.
-
-        Returns:
-            str: The reconstructed string. Structural tokens (<pad>, <bos>, <eos>) 
-                 are ignored. Unknown tokens fallback to "<unk>".
-        """
+        """IDs back to text, structural tokens dropped."""
         decoded_chars = []
 
         for token in tokens:

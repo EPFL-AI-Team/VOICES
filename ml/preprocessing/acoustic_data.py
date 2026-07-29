@@ -31,7 +31,6 @@ class PrecomputedAcousticDataset(Dataset):
         else:
             print(f"Scanning sequence lengths for {len(self.files)} files in {data_dir}...")
             for f in self.files:
-                # Load only to extract the sequence length of the mel-spectrogram
                 d = torch.load(f, weights_only=True)
                 self.lengths.append(d["mel_target"].size(1))
 
@@ -41,8 +40,6 @@ class PrecomputedAcousticDataset(Dataset):
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
         if self.cache:
             return self.data[index]
-        # Loads the dictionary saved by the preprocessing script
-        # weights_only=True is a modern PyTorch security best practice
         item = torch.load(self.files[index], weights_only=True)
         
         if self.stats is not None:
@@ -78,10 +75,8 @@ class DistributedBucketBatchSampler(Sampler):
         self.seed = seed
         self.epoch = 0
 
-        # Sort indices by sequence length
         sorted_indices = sorted(range(len(lengths)), key=lambda i: lengths[i])
 
-        # Group indices into batches
         self.batches = [
             sorted_indices[i : i + batch_size]
             for i in range(0, len(sorted_indices), batch_size)
@@ -92,18 +87,16 @@ class DistributedBucketBatchSampler(Sampler):
     def __iter__(self):
         import random
         import math
-        # Seed generator deterministically based on epoch
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
 
         if self.shuffle:
-            # Deterministic batch shuffle based on PyTorch generator
             indices = torch.randperm(len(self.batches), generator=g).tolist()
             shuffled_batches = [self.batches[i] for i in indices]
         else:
             shuffled_batches = list(self.batches)
 
-        # Ensure the total number of batches is evenly divisible by num_replicas
+        # Pad to a multiple of num_replicas.
         if self.drop_last:
             num_batches_per_replica = len(shuffled_batches) // self.num_replicas
             total_batches = num_batches_per_replica * self.num_replicas
@@ -118,7 +111,6 @@ class DistributedBucketBatchSampler(Sampler):
                 else:
                     shuffled_batches += (shuffled_batches * math.ceil(padding_size / len(shuffled_batches)))[:padding_size]
 
-        # Subsample batches for this replica/rank
         my_batches = shuffled_batches[self.rank :: self.num_replicas]
 
         for batch in my_batches:
@@ -136,15 +128,10 @@ class DistributedBucketBatchSampler(Sampler):
 
 
 def acoustic_collate_fn(batch):
-    """
-    Collate function that pads variable-length sequences in a batch
-    and generates the boolean src_mask and mel_mask required by the model.
-    Must be a top-level function so it can be pickled by PyTorch multiprocessing workers.
-    """
-    # Extract individual items from the batch list
+    """Pad a batch to uniform length and build the boolean masks."""
     text_tokens = [b["text_tokens"] for b in batch]
     
-    # Mels are shape (80, T). We transpose to (T, 80) for standard sequence padding
+    # (80, T) -> (T, 80) for sequence padding.
     mel_targets = [b["mel_target"].T for b in batch] 
     
     target_durations = [b["target_durations"] for b in batch]
@@ -152,24 +139,21 @@ def acoustic_collate_fn(batch):
     target_energy = [b["target_energy"] for b in batch]
     target_waveform = [b["target_waveform"] for b in batch]
 
-    # Pad sequences
-    # 0 is assumed to be the padding token ID for text
+    # pad_id is 0.
     text_padded = pad_sequence(text_tokens, batch_first=True, padding_value=0)
     
-    # Pad mels (B, max_mel_len, 80)
     mel_padded = pad_sequence(mel_targets, batch_first=True, padding_value=0.0) 
     
     dur_padded = pad_sequence(target_durations, batch_first=True, padding_value=0)
     pitch_padded = pad_sequence(target_pitch, batch_first=True, padding_value=0.0)
     energy_padded = pad_sequence(target_energy, batch_first=True, padding_value=0.0)
     
-    # Pad waveforms with strict 0.0 absolute silence to prevent DC offset penalties
+    # Pad waveforms with exact 0.0 to avoid a DC offset penalty.
     waveform_padded = pad_sequence(target_waveform, batch_first=True, padding_value=0.0)
 
-    # Create Boolean Masks (True = Valid, False = Pad)
+    # True = valid, False = pad.
     src_mask = (text_padded != 0)
     
-    # For the mel mask, we calculate the true length of each mel in the batch
     mel_lengths = torch.tensor([m.size(0) for m in mel_targets])
     max_mel_len = mel_padded.size(1)
     mel_mask = torch.arange(max_mel_len).expand(len(mel_lengths), max_mel_len) < mel_lengths.unsqueeze(1)

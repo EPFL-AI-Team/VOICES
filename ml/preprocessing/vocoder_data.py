@@ -20,11 +20,7 @@ from torch.utils.data import Dataset
 
 
 def apply_preemphasis(waveform: torch.Tensor, coeff: float = 0.97) -> torch.Tensor:
-    """Pre-emphasis high-pass filter: y[n] = x[n] - coeff * x[n-1].
-
-    Mirrors the formula in AudioPreprocessor (audio_preprocessor.py:70-73) exactly,
-    keeping the first sample as-is. Works on any tensor of shape (..., T).
-    """
+    """First-order pre-emphasis filter."""
     if coeff == 0.0:
         return waveform
     return torch.cat(
@@ -76,8 +72,7 @@ class VocoderDataset(Dataset):
             else:
                 waveform = F.pad(waveform, (0, self.segment_size - waveform.size(1)))
 
-        # Input mel: pre-emphasized domain (matches the acoustic model's mels).
-        # Target audio: raw, natural waveform (what we want the vocoder to emit).
+        # Mel is pre-emphasized, target audio is the raw waveform.
         waveform_for_mel = apply_preemphasis(waveform, self.pre_emphasis)
         mel = self.amplitude_to_db(self.mel_spectrogram(waveform_for_mel)).squeeze(0)
         audio = waveform.squeeze(0)

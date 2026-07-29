@@ -11,11 +11,7 @@ from ml.text_processing.phoneme_tokenizer import PhonemeTokenizer
 
 
 class LibriG2PDataset(Dataset):
-    """
-    Wraps the `flexthink/librig2p-nostress` corpus and local homograph data.
-    Uses literal data duplication to achieve desired training distributions
-    so that custom batch samplers can be used downstream.
-    """
+    """Streams librig2p-nostress, yielding (grapheme_ids, phoneme_ids)."""
 
     HF_DATASET_NAME = "flexthink/librig2p-nostress-space"
     VALID_SPLITS = {"train", "valid", "test"}
@@ -40,11 +36,9 @@ class LibriG2PDataset(Dataset):
 
         loaded_datasets = []
 
-        # Helper to filter out long sequences
         def filter_length(example):
             return len(example["char"]) <= self.MAX_CHAR_LENGTH
 
-        # Load Hugging Face data
         for source in self.sources:
             split_name = f"{source}_{split}"
             data_files = f"hf://datasets/{self.HF_DATASET_NAME}@~parquet/default/{split_name}/*.parquet"
@@ -57,12 +51,11 @@ class LibriG2PDataset(Dataset):
             ds = ds.filter(filter_length)
             loaded_datasets.append(ds)
 
-        # Inject and upsample homograph data
+        # Upsample the mined homograph set to ~25% of the data.
         if split == "train":
             data_dir = Path(__file__).resolve().parent.parent / "data"
             ultimate_homo_path = data_dir / "mined_homograph_sentences_ultimate_phonemes_FINAL"
             
-            # Multiply the dataset to represent ~25% of the total
             UPSAMPLE_FACTOR = 3 
             
             if ultimate_homo_path.exists():
